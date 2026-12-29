@@ -1,0 +1,3426 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>DEBESCO FAMILY - Portal Kebersamaan Keluarga</title>
+
+    <!-- ================= PWA META & MANIFEST ================= -->
+    <link rel="manifest" href="manifest.json">
+    <meta name="theme-color" content="#6e5c4f">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="DEBESCO FAMILY">
+    <link rel="apple-touch-icon" href="https://cdn-icons-png.flaticon.com/512/3075/3075977.png">
+
+    <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+
+    <!-- ================= SDK FIREBASE (MODULAR v10) + STORAGE + AUTH ================= -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+        import {
+            getAuth,
+            GoogleAuthProvider,
+            signInWithPopup,
+            signInWithRedirect,
+            getRedirectResult,
+            signOut,
+            onAuthStateChanged
+        } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+        import {
+            getFirestore,
+            doc,
+            setDoc,
+            getDoc,
+            onSnapshot
+        } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+        import {
+            getStorage,
+            ref,
+            uploadBytes,
+            getDownloadURL
+        } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-storage.js";
+
+        const firebaseConfig = {
+            apiKey: "AIzaSyB0qYOYk2hGXM0zJ-J5I3FyoiResndvCPg",
+            authDomain: "debessco-family.firebaseapp.com",
+            projectId: "debessco-family",
+            storageBucket: "debessco-family.firebasestorage.app",
+            messagingSenderId: "13705254704",
+            appId: "1:13705254704:web:b6f7cd3194402c633a9af5",
+        };
+
+        const isFirebaseConfigured = !firebaseConfig.apiKey.includes("GANTI");
+
+        let app = null, auth = null, db = null, provider = null;
+        let storage = null;
+
+        if (isFirebaseConfigured) {
+            try {
+                app = initializeApp(firebaseConfig);
+                auth = getAuth(app);
+                db = getFirestore(app);
+                storage = getStorage(app);
+                provider = new GoogleAuthProvider();
+                provider.setCustomParameters({ prompt: 'select_account' });
+                window.__FIREBASE_READY__ = true;
+            } catch (err) {
+                console.warn("Firebase init gagal:", err);
+                window.__FIREBASE_READY__ = false;
+            }
+        } else {
+            window.__FIREBASE_READY__ = false;
+        }
+
+        function mapUser(user) {
+            return {
+                email: user.email,
+                name: user.displayName || (user.email ? user.email.split('@')[0] : 'Pengguna'),
+                photoURL: user.photoURL,
+                uid: user.uid
+            };
+        }
+
+        async function compressImageFile(file, maxWidth = 900, quality = 0.72) {
+            return new Promise((resolve) => {
+                const img = new Image();
+                const reader = new FileReader();
+                reader.onload = (e) => { img.src = e.target.result; };
+                img.onload = () => {
+                    const scale = Math.min(1, maxWidth / img.width);
+                    const canvas = document.createElement('canvas');
+                    canvas.width = Math.round(img.width * scale);
+                    canvas.height = Math.round(img.height * scale);
+                    const ctx = canvas.getContext('2d');
+                    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                    canvas.toBlob((blob) => resolve(blob || file), 'image/jpeg', quality);
+                };
+                img.onerror = () => resolve(file);
+                reader.readAsDataURL(file);
+            });
+        }
+
+        window.firebaseHelpers = {
+            isFirebaseConfigured,
+
+            // Login Google. SELALU mengembalikan objek:
+            //   { ok:true, user }  |  { ok:false, redirecting:true }  |  { ok:false, code, message }
+            // PENTING: signInWithRedirect(auth, provider) dipanggil langsung (tanpa await sebelumnya)
+            // supaya tidak diblokir popup-blocker browser.
+            async googleLogin() {
+                if (!window.__FIREBASE_READY__) {
+                    return { ok: false, code: 'firebase/not-ready', message: 'Firebase belum siap.' };
+                }
+                try {
+                    const result = await signInWithPopup(auth, provider);
+                    return { ok: true, user: mapUser(result.user) };
+                } catch (e) {
+                    console.warn("Google login error:", e.code, e.message);
+                    // Fallback: popup diblokir / tidak didukung (mis. mode PWA di HP) -> pakai redirect
+                    if (e.code === 'auth/popup-blocked' || e.code === 'auth/operation-not-supported-in-this-environment') {
+                        try {
+                            await signInWithRedirect(auth, provider);
+                            return { ok: false, redirecting: true };
+                        } catch (e2) {
+                            return { ok: false, code: e2.code || 'unknown', message: e2.message };
+                        }
+                    }
+                    return { ok: false, code: e.code || 'unknown', message: e.message };
+                }
+            },
+
+            // Dipanggil saat halaman dimuat ulang setelah login redirect.
+            // null = tidak ada hasil redirect.
+            async handleRedirectResult() {
+                if (!window.__FIREBASE_READY__) return null;
+                try {
+                    const result = await getRedirectResult(auth);
+                    if (result && result.user) return { ok: true, user: mapUser(result.user) };
+                    return null;
+                } catch (e) {
+                    console.warn("Redirect result error:", e.code, e.message);
+                    return { ok: false, code: e.code || 'unknown', message: e.message };
+                }
+            },
+
+            async logout() {
+                if (window.__FIREBASE_READY__ && auth) {
+                    try { await signOut(auth); } catch (e) {}
+                }
+            },
+
+            // Menyimpan hanya field yang berubah. Mengembalikan { ok, skipped } atau { ok:false, code, message }
+            async saveFamilyData(dataObj) {
+                if (!window.__FIREBASE_READY__) {
+                    return { ok: false, code: 'firebase/not-ready', message: 'Firebase belum siap.' };
+                }
+                const safeObj = {};
+                const skipped = [];
+                for (const k of Object.keys(dataObj)) {
+                    const raw = typeof dataObj[k] === 'string' ? dataObj[k] : JSON.stringify(dataObj[k]);
+                    if (raw && raw.length > 900000) {
+                        console.warn(`Field ${k} terlalu besar untuk Firestore, dilewati.`);
+                        skipped.push(k);
+                        continue;
+                    }
+                    safeObj[k] = dataObj[k];
+                }
+                const keys = Object.keys(safeObj);
+                if (keys.length === 0) return { ok: true, skipped };
+                try {
+                    // mergeFields: tiap field diganti utuh (bukan digabung), jadi data yang dihapus ikut terhapus di cloud
+                    await setDoc(doc(db, "families", "debessco_family"), safeObj, { mergeFields: keys });
+                    return { ok: true, skipped };
+                } catch (e) {
+                    console.warn("Firestore save error:", e.code, e.message);
+                    return { ok: false, code: e.code || 'unknown', message: e.message, skipped };
+                }
+            },
+
+            // Simpan lokasi satu anggota saja (tidak menimpa lokasi anggota lain)
+            async saveLocation(memberId, loc) {
+                if (!window.__FIREBASE_READY__) {
+                    return { ok: false, code: 'firebase/not-ready', message: 'Firebase belum siap.' };
+                }
+                try {
+                    await setDoc(doc(db, "families", "debessco_family"), { deb_locations: { [memberId]: loc } }, { merge: true });
+                    return { ok: true };
+                } catch (e) {
+                    return { ok: false, code: e.code || 'unknown', message: e.message };
+                }
+            },
+
+            // Ambil data cloud satu kali. { ok:true, data } atau { ok:false, code, message }
+            async loadFamilyDataOnce() {
+                if (!window.__FIREBASE_READY__) {
+                    return { ok: false, code: 'firebase/not-ready', message: 'Firebase belum siap.' };
+                }
+                try {
+                    const snap = await getDoc(doc(db, "families", "debessco_family"));
+                    return { ok: true, data: snap.exists() ? snap.data() : null };
+                } catch (e) {
+                    console.warn("Firestore load error:", e.code, e.message);
+                    return { ok: false, code: e.code || 'unknown', message: e.message };
+                }
+            },
+
+            // Mengembalikan fungsi unsubscribe. Perubahan lokal yang belum terkonfirmasi server diabaikan.
+            subscribeFamilyData(callback, errorCallback) {
+                if (!window.__FIREBASE_READY__) return null;
+                try {
+                    return onSnapshot(doc(db, "families", "debessco_family"), (snap) => {
+                        if (snap.metadata.hasPendingWrites) return;
+                        callback(snap.exists() ? snap.data() : null, { fromCache: snap.metadata.fromCache });
+                    }, (err) => {
+                        console.warn("Firestore snapshot error:", err.code, err.message);
+                        if (errorCallback) errorCallback(err);
+                    });
+                } catch (e) {
+                    console.warn("Subscribe error:", e);
+                    return null;
+                }
+            },
+
+            onAuth(cb) {
+                if (window.__FIREBASE_READY__ && auth) {
+                    try { onAuthStateChanged(auth, cb); } catch (e) {}
+                }
+            },
+
+            async uploadFileToStorage(file, folderPath = 'uploads') {
+                const compressedBlob = await compressImageFile(file);
+                if (!window.__FIREBASE_READY__ || !storage) {
+                    return await new Promise((resolve) => {
+                        const reader = new FileReader();
+                        reader.onload = (ev) => resolve(ev.target.result);
+                        reader.readAsDataURL(compressedBlob);
+                    });
+                }
+                try {
+                    const safeName = `${Date.now()}_${(file.name || 'foto.jpg').replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+                    const storageRef = ref(storage, `${folderPath}/${safeName}`);
+                    const snapshot = await uploadBytes(storageRef, compressedBlob);
+                    const downloadURL = await getDownloadURL(snapshot.ref);
+                    return downloadURL;
+                } catch (e) {
+                    console.warn("Firebase Storage upload error (fallback base64):", e.message);
+                    window.dispatchEvent(new CustomEvent('sync-error', { detail: { kind: 'upload', code: e.code || 'unknown', message: e.message } }));
+                    return await new Promise((resolve) => {
+                        const reader = new FileReader();
+                        reader.onload = (ev) => resolve(ev.target.result);
+                        reader.readAsDataURL(compressedBlob);
+                    });
+                }
+            }
+        };
+
+        // Beri tahu script biasa bahwa Firebase sudah siap dipakai
+        window.dispatchEvent(new Event('firebase-ready'));
+    </script>
+
+    <style>
+        :root {
+            --bg-body: #d8c8b8;
+            --bg-panel: #f3eadf;
+            --bg-card: #ffffff;
+            --primary: #8b7362;
+            --primary-light: #cbb8a8;
+            --accent: #6b8e78;
+            --accent-bg: #e2ebe5;
+            --danger: #d9534f;
+            --text-dark: #3a322d;
+            --text-muted: #7a6f68;
+            --border-radius: 16px;
+            --shadow: 0 8px 24px rgba(60, 45, 35, 0.12);
+        }
+
+        * { margin: 0; padding: 0; box-sizing: border-box; font-family: 'Poppins', sans-serif; }
+
+        body {
+            background-color: var(--bg-body);
+            color: var(--text-dark);
+            padding: 24px;
+            display: flex;
+            justify-content: center;
+            align-items: flex-start;
+            min-height: 100vh;
+        }
+
+        .app-container {
+            display: grid;
+            grid-template-columns: 1fr 360px;
+            gap: 28px;
+            max-width: 1520px;
+            width: 100%;
+        }
+
+        .desktop-wrapper {
+            background: var(--bg-panel);
+            border-radius: 20px;
+            box-shadow: var(--shadow);
+            overflow: hidden;
+            border: 6px solid #b5a392;
+        }
+
+        .browser-bar {
+            background: #7c7468;
+            padding: 8px 16px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            color: #fff;
+            font-size: 12px;
+        }
+        .browser-dots span {
+            display: inline-block;
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            margin-right: 5px;
+            background: #f5a623;
+        }
+        .browser-dots span:nth-child(2) { background: #e94e3d; }
+        .browser-dots span:nth-child(3) { background: #50e3c2; }
+
+        .navbar {
+            background: #f7efe6;
+            padding: 12px 20px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            border-bottom: 1px solid #e5d8c8;
+            flex-wrap: wrap;
+            gap: 10px;
+        }
+
+        .brand {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            font-weight: 700;
+            font-size: 16px;
+            color: var(--text-dark);
+            line-height: 1.1;
+            cursor: pointer;
+        }
+        .brand i { font-size: 24px; color: #5c4b3f; }
+
+        .nav-links {
+            display: flex;
+            gap: 8px;
+            list-style: none;
+            align-items: center;
+            flex-wrap: wrap;
+        }
+
+        .nav-links li a {
+            text-decoration: none;
+            color: var(--text-muted);
+            font-size: 12px;
+            font-weight: 500;
+            display: flex;
+            align-items: center;
+            gap: 5px;
+            padding: 6px 10px;
+            border-radius: 8px;
+            transition: 0.2s;
+            cursor: pointer;
+        }
+
+        .nav-links li a:hover,
+        .nav-links li a.active {
+            color: var(--text-dark);
+            background: #e9dccd;
+        }
+
+        .btn-add-member {
+            background: #d1bba8;
+            color: var(--text-dark);
+            border: none;
+            padding: 7px 12px;
+            border-radius: 20px;
+            font-size: 11px;
+            font-weight: 600;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            gap: 5px;
+            transition: 0.2s;
+        }
+        .btn-add-member:hover { background: #bfa48e; }
+
+        .btn-emergency {
+            background: var(--danger);
+            color: #fff;
+            border: none;
+            padding: 7px 14px;
+            border-radius: 20px;
+            font-size: 11px;
+            font-weight: 700;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            box-shadow: 0 4px 10px rgba(217, 83, 79, 0.35);
+            animation: pulse 1.8s infinite;
+        }
+        @keyframes pulse {
+            0% { transform: scale(1); }
+            50% { transform: scale(1.04); }
+            100% { transform: scale(1); }
+        }
+
+        .main-content {
+            padding: 20px;
+            display: grid;
+            grid-template-columns: 1.35fr 1fr;
+            gap: 20px;
+        }
+
+        .hero-banner {
+            position: relative;
+            border-radius: var(--border-radius);
+            overflow: hidden;
+            height: 240px;
+            background: #2b2623;
+            box-shadow: var(--shadow);
+            margin-bottom: 16px;
+        }
+
+        .hero-banner img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            object-position: center 25%;
+            filter: brightness(0.75);
+        }
+
+        .hero-overlay {
+            position: absolute;
+            inset: 0;
+            background: linear-gradient(90deg, rgba(25,20,18,0.85) 0%, rgba(25,20,18,0.35) 65%, transparent 100%);
+            padding: 24px;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            color: #fff;
+        }
+
+        .hero-overlay h1 {
+            font-size: 23px;
+            font-weight: 700;
+            line-height: 1.2;
+            margin-bottom: 6px;
+        }
+
+        .hero-overlay p {
+            font-size: 12px;
+            color: #e0d6ce;
+            max-width: 340px;
+            margin-bottom: 14px;
+            line-height: 1.5;
+        }
+
+        .hero-actions {
+            display: flex;
+            gap: 10px;
+            flex-wrap: wrap;
+        }
+
+        .btn-hero, .btn-upload-cover {
+            align-self: flex-start;
+            background: #c89d84;
+            color: #fff;
+            text-decoration: none;
+            padding: 7px 15px;
+            border-radius: 20px;
+            font-size: 11px;
+            font-weight: 500;
+            transition: 0.2s;
+            border: none;
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+        }
+        .btn-upload-cover {
+            background: rgba(255,255,255,0.22);
+            backdrop-filter: blur(4px);
+        }
+        .btn-hero:hover { background: #b0836a; }
+        .btn-upload-cover:hover { background: rgba(255,255,255,0.35); }
+
+        .section-title {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            font-size: 14px;
+            font-weight: 600;
+            margin-bottom: 12px;
+            color: var(--text-dark);
+        }
+        .badge-num {
+            background: #b59e8a;
+            color: #fff;
+            width: 22px;
+            height: 22px;
+            border-radius: 50%;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 11px;
+            font-weight: 700;
+        }
+
+        .left-col {
+            display: flex;
+            flex-direction: column;
+            gap: 18px;
+        }
+
+        .two-col-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 18px;
+        }
+
+        .izin-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 12px;
+        }
+
+        .card {
+            background: var(--bg-card);
+            border-radius: var(--border-radius);
+            padding: 14px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.05);
+            position: relative;
+        }
+
+        .izin-card .top-row {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            margin-bottom: 10px;
+            padding-right: 22px;
+        }
+
+        .izin-close-btn {
+            position: absolute;
+            top: 8px;
+            right: 8px;
+            width: 20px;
+            height: 20px;
+            border-radius: 50%;
+            border: none;
+            background: #f2e4dc;
+            color: #9e3030;
+            font-size: 10px;
+            font-weight: 700;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            transition: 0.2s;
+        }
+        .izin-close-btn:hover {
+            background: #d9534f;
+            color: #fff;
+        }
+
+        .avatar-sm {
+            width: 36px;
+            height: 36px;
+            border-radius: 50%;
+            object-fit: cover;
+            border: 2px solid #d9c8b8;
+        }
+
+        .izin-info h4 { font-size: 12px; font-weight: 600; }
+        .izin-info p { font-size: 11px; color: var(--text-muted); }
+
+        .status-dot {
+            margin-left: auto;
+            color: var(--accent);
+            font-size: 14px;
+        }
+        .status-dot.rejected { color: #c94a4a; }
+
+        .izin-status {
+            background: #f5ede4;
+            color: #5a4b41;
+            font-size: 10px;
+            font-weight: 700;
+            padding: 5px 10px;
+            border-radius: 12px;
+            display: inline-block;
+            margin-bottom: 10px;
+        }
+        .izin-status.approved { background: #dcebe1; color: #2e6b46; }
+        .izin-status.rejected { background: #f6dede; color: #9e3030; }
+
+        .izin-actions { display: flex; gap: 5px; flex-wrap: wrap; }
+
+        .pill-btn {
+            background: #e9ddd0;
+            border: none;
+            padding: 5px 10px;
+            border-radius: 12px;
+            font-size: 10px;
+            font-weight: 600;
+            color: #4b3e35;
+            cursor: pointer;
+            transition: 0.2s;
+            text-decoration: none;
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+        }
+        .pill-btn:hover { background: #d6c3b0; }
+
+        .kontak-card {
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+        }
+        .kontak-card h3 { font-size: 13px; margin-bottom: 2px; }
+        .kontak-card .sub { font-size: 10px; color: var(--text-muted); margin-bottom: 8px; }
+        .kontak-person {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            cursor: pointer;
+            padding: 5px 6px;
+            border-radius: 10px;
+            transition: 0.2s;
+        }
+        .kontak-person:hover { background: #f5ede4; }
+        .phone-icon {
+            width: 30px;
+            height: 30px;
+            border-radius: 50%;
+            background: #d9c5b2;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: #4b3e35;
+            font-size: 12px;
+        }
+
+        .kalender-card { display: flex; flex-direction: column; }
+        .cal-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            font-size: 12px;
+            font-weight: 600;
+            margin-bottom: 10px;
+        }
+        .cal-nav-btn {
+            background: #f0e6dc;
+            border: none;
+            width: 24px;
+            height: 24px;
+            border-radius: 50%;
+            cursor: pointer;
+            color: var(--text-dark);
+        }
+        .cal-nav-btn:hover { background: #d6c3b0; }
+
+        .cal-grid {
+            display: grid;
+            grid-template-columns: repeat(7, 1fr);
+            text-align: center;
+            font-size: 11px;
+            gap: 4px;
+            margin-bottom: 10px;
+        }
+        .cal-day-name { font-weight: 600; color: var(--text-muted); font-size: 10px; }
+        .cal-date {
+            padding: 4px;
+            border-radius: 50%;
+            cursor: pointer;
+            transition: 0.15s;
+            position: relative;
+        }
+        .cal-date:hover:not(.empty) { background: #f0e1d2; }
+        .cal-date.active { background: #b59e8a; color: #fff; font-weight: 600; }
+        .cal-date.holiday { color: #c94a4a; font-weight: 700; }
+        .cal-date.has-note::after {
+            content: '•';
+            position: absolute;
+            bottom: 0px;
+            left: 50%;
+            transform: translateX(-50%);
+            color: #b56b52;
+            font-weight: 700;
+        }
+        .cal-date.empty { cursor: default; }
+
+        .cal-events {
+            font-size: 10px;
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+            border-top: 1px solid #f0e6dc;
+            padding-top: 8px;
+            max-height: 115px;
+            overflow-y: auto;
+        }
+        .cal-event-item {
+            display: flex;
+            justify-content: space-between;
+            color: var(--text-muted);
+        }
+        .cal-event-item strong { color: var(--text-dark); }
+        .cal-event-item.holiday-item strong { color: #c94a4a; }
+
+        .right-col {
+            display: flex;
+            flex-direction: column;
+            gap: 16px;
+        }
+
+        .clock-card {
+            background: linear-gradient(135deg, #4b3e35, #6e5c4f);
+            color: #fff;
+            border-radius: var(--border-radius);
+            padding: 16px 18px;
+            text-align: center;
+            box-shadow: var(--shadow);
+            position: relative;
+        }
+        .clock-time {
+            font-size: 36px;
+            font-weight: 700;
+            letter-spacing: 2px;
+            line-height: 1.1;
+            font-variant-numeric: tabular-nums;
+        }
+        .clock-date {
+            font-size: 11px;
+            color: #dfd3c8;
+            margin-top: 4px;
+        }
+        .alarm-bar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-top: 10px;
+            background: rgba(255,255,255,0.12);
+            padding: 6px 10px;
+            border-radius: 10px;
+            font-size: 10px;
+        }
+        .alarm-bar button {
+            background: #c89d84;
+            border: none;
+            color: #fff;
+            padding: 4px 10px;
+            border-radius: 8px;
+            font-size: 10px;
+            font-weight: 600;
+            cursor: pointer;
+        }
+        .alarm-bar button.active-alarm { background: #5cb874; }
+
+        .salat-card {
+            background: #e8ddd0;
+            border-radius: var(--border-radius);
+            padding: 14px;
+            position: relative;
+        }
+        .salat-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-start;
+            margin-bottom: 8px;
+        }
+        .salat-header h3 { font-size: 13px; font-weight: 700; }
+        .salat-header p { font-size: 11px; color: var(--text-muted); }
+        .salat-list { display: flex; flex-direction: column; gap: 5px; }
+        .salat-row {
+            display: flex;
+            justify-content: space-between;
+            font-size: 11px;
+            padding: 4px 8px;
+            border-radius: 6px;
+            background: rgba(255,255,255,0.4);
+            cursor: pointer;
+        }
+        .salat-row.active { background: #cbb39e; font-weight: 600; }
+
+        .pelajaran-card {
+            background: #fff;
+            border-radius: var(--border-radius);
+            padding: 14px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.05);
+        }
+        .pelajaran-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 8px;
+            flex-wrap: wrap;
+            gap: 6px;
+        }
+        .pelajaran-header h3 { font-size: 13px; font-weight: 700; }
+        .tab-pills { display: flex; gap: 4px; flex-wrap: wrap; }
+        .tab-pill {
+            border: none;
+            padding: 3px 9px;
+            border-radius: 12px;
+            font-size: 10px;
+            cursor: pointer;
+            background: #f0e6dc;
+            color: var(--text-muted);
+        }
+        .tab-pill.active { background: #a98e78; color: #fff; font-weight: 600; }
+
+        .schedule-table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 10px;
+            border-radius: 8px;
+            overflow: hidden;
+        }
+        .schedule-table th {
+            background: #efe5da;
+            padding: 5px 5px;
+            text-align: left;
+            font-weight: 600;
+        }
+        .schedule-table td {
+            padding: 5px 5px;
+            border-bottom: 1px solid #f5eee7;
+        }
+        .schedule-table tr:nth-child(even) { background: #faf6f1; }
+
+        .ekskul-card {
+            background: #fff;
+            border-radius: var(--border-radius);
+            padding: 14px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.05);
+        }
+        .ekskul-list {
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+            margin-top: 8px;
+        }
+        .ekskul-item {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            background: #f5ede4;
+            padding: 6px 10px;
+            border-radius: 8px;
+            font-size: 10px;
+        }
+
+        .profil-section {
+            background: #e8ddd0;
+            border-radius: var(--border-radius);
+            padding: 12px 14px;
+        }
+        .profil-avatars {
+            display: flex;
+            gap: 10px;
+            margin-top: 8px;
+            justify-content: space-between;
+            flex-wrap: wrap;
+        }
+        .profil-item {
+            text-align: center;
+            cursor: pointer;
+            position: relative;
+            width: 62px;
+        }
+        .profil-item img {
+            width: 46px;
+            height: 46px;
+            border-radius: 50%;
+            object-fit: cover;
+            border: 2px solid #fff;
+            box-shadow: 0 2px 6px rgba(0,0,0,0.12);
+        }
+        .profil-item.active img {
+            border-color: #8c6d53;
+            transform: scale(1.06);
+        }
+        .profil-item p {
+            font-size: 9px;
+            font-weight: 600;
+            margin-top: 4px;
+            white-space: nowrap;
+        }
+        .upload-badge {
+            position: absolute;
+            bottom: 20px;
+            right: 4px;
+            background: #8c6d53;
+            color: #fff;
+            width: 16px;
+            height: 16px;
+            border-radius: 50%;
+            font-size: 8px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+        }
+        .edit-member-btn {
+            position: absolute;
+            bottom: 20px;
+            left: 2px;
+            background: #5c7c8a;
+            color: #fff;
+            width: 16px;
+            height: 16px;
+            border-radius: 50%;
+            font-size: 8px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+        }
+
+        .galeri-section {
+            background: #fff;
+            border-radius: var(--border-radius);
+            padding: 14px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.05);
+        }
+        .galeri-grid {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 8px;
+            margin-top: 8px;
+        }
+        .galeri-item {
+            position: relative;
+            height: 75px;
+            border-radius: 8px;
+            overflow: hidden;
+        }
+        .galeri-item img { width: 100%; height: 100%; object-fit: cover; }
+        .galeri-caption {
+            position: absolute;
+            bottom: 0;
+            inset-inline: 0;
+            background: rgba(0,0,0,0.55);
+            color: #fff;
+            font-size: 8px;
+            padding: 2px 4px;
+            text-align: center;
+        }
+        .galeri-del-btn {
+            position: absolute;
+            top: 3px;
+            right: 3px;
+            background: rgba(217, 83, 79, 0.9);
+            color: #fff;
+            border: none;
+            width: 18px;
+            height: 18px;
+            border-radius: 50%;
+            font-size: 9px;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .mobile-mockup {
+            background: #f3eadf;
+            border-radius: 40px;
+            border: 8px solid #2c2623;
+            box-shadow: 0 20px 45px rgba(0,0,0,0.28);
+            overflow: hidden;
+            display: flex;
+            flex-direction: column;
+            height: fit-content;
+            position: sticky;
+            top: 24px;
+        }
+
+        .phone-notch {
+            background: #2c2623;
+            height: 22px;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+        }
+        .notch-camera { width: 10px; height: 10px; background: #111; border-radius: 50%; }
+
+        .mobile-header {
+            padding: 12px 16px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            background: #f7efe6;
+            border-bottom: 1px solid #e5d8c8;
+        }
+        .mobile-header h2 { font-size: 14px; font-weight: 700; line-height: 1.1; }
+        .mobile-header-icons { display: flex; gap: 12px; font-size: 15px; cursor: pointer; }
+
+        .mobile-body { padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+
+        .mobile-hero {
+            position: relative;
+            border-radius: 14px;
+            overflow: hidden;
+            height: 145px;
+            background: #2b2623;
+        }
+        .mobile-hero img { width: 100%; height: 100%; object-fit: cover; filter: brightness(0.65); }
+        .mobile-hero-text {
+            position: absolute;
+            inset: 0;
+            padding: 12px;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            color: #fff;
+        }
+        .mobile-hero-text h3 { font-size: 13px; font-weight: 700; margin-bottom: 4px; }
+        .mobile-hero-text p { font-size: 9px; color: #ddd; }
+
+        .wa-banner {
+            background: #fff;
+            border-radius: 10px;
+            padding: 8px 10px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            font-size: 9px;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.06);
+        }
+        .wa-banner-left { display: flex; align-items: center; gap: 8px; }
+        .wa-icon {
+            background: #6b8e78;
+            color: #fff;
+            width: 26px;
+            height: 26px;
+            border-radius: 6px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 13px;
+        }
+
+        .map-container {
+            height: 190px;
+            border-radius: 10px;
+            overflow: hidden;
+            margin-bottom: 8px;
+            border: 1px solid #d5c8b8;
+            z-index: 1;
+        }
+
+        .modal-overlay {
+            position: fixed;
+            inset: 0;
+            background: rgba(0,0,0,0.55);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            z-index: 9999;
+            opacity: 0;
+            pointer-events: none;
+            transition: 0.2s;
+        }
+        .modal-overlay.open { opacity: 1; pointer-events: auto; }
+        .modal-box {
+            background: #fff;
+            border-radius: 16px;
+            padding: 20px;
+            width: 92%;
+            max-width: 420px;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.3);
+            max-height: 85vh;
+            overflow-y: auto;
+        }
+        .modal-box h3 { font-size: 15px; margin-bottom: 12px; }
+        .modal-field { margin-bottom: 10px; }
+        .modal-field label { display: block; font-size: 11px; color: var(--text-muted); margin-bottom: 4px; }
+        .modal-field input, .modal-field textarea, .modal-field select {
+            width: 100%;
+            padding: 8px 10px;
+            border-radius: 8px;
+            border: 1px solid #d5c8b8;
+            font-size: 12px;
+        }
+        .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+
+        .izin-popup-notif {
+            position: fixed;
+            top: 20px;
+            right: 20px;
+            background: #fff;
+            border-left: 5px solid #6b8e78;
+            border-radius: 12px;
+            padding: 14px 16px;
+            width: 310px;
+            box-shadow: 0 10px 28px rgba(0,0,0,0.22);
+            z-index: 9998;
+            animation: slideIn 0.3s ease;
+        }
+        @keyframes slideIn {
+            from { transform: translateX(120%); }
+            to { transform: translateX(0); }
+        }
+
+        .toast {
+            position: fixed;
+            bottom: 24px;
+            left: 50%;
+            transform: translateX(-50%) translateY(20px);
+            background: #3a322d;
+            color: #fff;
+            padding: 10px 18px;
+            border-radius: 20px;
+            font-size: 12px;
+            box-shadow: 0 6px 20px rgba(0,0,0,0.25);
+            opacity: 0;
+            pointer-events: none;
+            transition: 0.25s;
+            z-index: 10000;
+        }
+        .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+        /* ====== LOGIN GATE MANUAL ====== */
+        #loginGate {
+            position: fixed;
+            inset: 0;
+            background: linear-gradient(135deg, #3a322d, #6e5c4f);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            z-index: 20000;
+            padding: 20px;
+        }
+        .login-card {
+            background: #f7efe6;
+            border-radius: 20px;
+            padding: 24px 22px;
+            width: 100%;
+            max-width: 390px;
+            box-shadow: 0 20px 50px rgba(0,0,0,0.4);
+            text-align: center;
+        }
+        .login-card .google-logo {
+            font-size: 26px;
+            font-weight: 700;
+            margin-bottom: 4px;
+            letter-spacing: -0.5px;
+        }
+        .login-card h3 { font-size: 15px; margin-bottom: 4px; }
+        .login-card p { font-size: 11px; color: var(--text-muted); margin-bottom: 14px; }
+        .login-role-tabs {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 6px;
+            margin-bottom: 12px;
+        }
+        .login-role-btn {
+            border: 1px solid #d5c8b8;
+            background: #fff;
+            border-radius: 10px;
+            padding: 8px 4px;
+            font-size: 11px;
+            font-weight: 600;
+            cursor: pointer;
+            color: var(--text-muted);
+            transition: 0.2s;
+        }
+        .login-role-btn.active {
+            background: #8c6d53;
+            color: #fff;
+            border-color: #8c6d53;
+        }
+        .login-btn {
+            width: 100%;
+            background: #4285F4;
+            color: #fff;
+            border: none;
+            padding: 11px;
+            border-radius: 12px;
+            font-size: 13px;
+            font-weight: 600;
+            cursor: pointer;
+            margin-top: 6px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+        }
+        .login-btn:hover { background: #3367d6; }
+        .login-btn:disabled { background: #9db9ee; cursor: wait; }
+
+        .login-error {
+            display: none;
+            margin-top: 10px;
+            background: #f6dede;
+            color: #9e3030;
+            border-radius: 10px;
+            padding: 8px 10px;
+            font-size: 11px;
+            line-height: 1.45;
+            text-align: left;
+        }
+
+        .sleep-warning-banner {
+            position: fixed;
+            top: 0;
+            left: 0;
+            right: 0;
+            background: #9e3030;
+            color: #fff;
+            padding: 10px 18px;
+            display: none;
+            align-items: center;
+            justify-content: space-between;
+            z-index: 15000;
+            font-size: 12px;
+            font-weight: 600;
+            box-shadow: 0 4px 14px rgba(0,0,0,0.25);
+        }
+        .sleep-modal-box {
+            border-top: 6px solid #d9534f;
+            text-align: center;
+        }
+
+        .btn-install-pwa {
+            position: fixed;
+            bottom: 24px;
+            right: 24px;
+            background: #6b8e78;
+            color: #fff;
+            border: none;
+            padding: 10px 16px;
+            border-radius: 24px;
+            font-size: 12px;
+            font-weight: 600;
+            box-shadow: 0 6px 20px rgba(0,0,0,0.28);
+            cursor: pointer;
+            display: none;
+            align-items: center;
+            gap: 8px;
+            z-index: 14000;
+        }
+
+        @media (max-width: 1180px) {
+            .app-container { grid-template-columns: 1fr; }
+            .mobile-mockup { max-width: 390px; margin: 0 auto; position: static; }
+            .main-content { grid-template-columns: 1fr; }
+        }
+        @media (max-width: 768px) {
+            body { padding: 10px; }
+            .two-col-grid, .izin-grid { grid-template-columns: 1fr; }
+        }
+    </style>
+</head>
+<body>
+
+<!-- ================= LOGIN GATE MANUAL + PILIH PERAN ================= -->
+<div id="loginGate">
+    <div class="login-card">
+        <div class="google-logo">
+            <span style="color:#4285F4">G</span><span style="color:#EA4335">o</span><span style="color:#FBBC05">o</span><span style="color:#4285F4">g</span><span style="color:#34A853">l</span><span style="color:#EA4335">e</span>
+        </div>
+        <h3>Masuk ke DEBESCO FAMILY</h3>
+        <p>Pilih status Anda di keluarga, lalu masuk dengan akun Google.</p>
+
+        <!-- Pilihan Peran -->
+        <div class="login-role-tabs">
+            <button class="login-role-btn active" id="roleBtnAyah" onclick="selectLoginRole('Ayah')">Ayah</button>
+            <button class="login-role-btn" id="roleBtnIbu" onclick="selectLoginRole('Ibu')">Ibu</button>
+            <button class="login-role-btn" id="roleBtnAnak" onclick="selectLoginRole('Anak')">Anak</button>
+        </div>
+
+        <!-- Pilihan Nama Anak (muncul jika role = Anak) -->
+        <div class="modal-field" id="anakSelectWrap" style="display:none; text-align:left;">
+            <label>Pilih Nama Anak yang Login</label>
+            <select id="loginChildName">
+                <option value="Muhsin">Muhsin (Anak 1)</option>
+                <option value="Alfaro">Alfaro (Anak 2)</option>
+                <option value="Fatia">Fatia (Anak 3)</option>
+            </select>
+        </div>
+
+        <button class="login-btn" id="googleLoginBtn" onclick="manualGoogleLogin()">
+            <i class="fa-brands fa-google"></i> Login Manual dengan Akun Google
+        </button>
+
+        <div class="login-error" id="loginError"></div>
+
+        <p style="margin-top:10px;font-size:9px;color:#999;">
+            Anda harus login secara manual. Sesi tidak otomatis masuk demi keamanan keluarga.
+        </p>
+    </div>
+</div>
+
+<!-- Tombol Install PWA -->
+<button class="btn-install-pwa" id="installPwaBtn" onclick="installPWA()">
+    <i class="fa-solid fa-download"></i> Install Aplikasi DEBESCO
+</button>
+
+<!-- ================= BANNER WARNING JAM TIDUR ================= -->
+<div class="sleep-warning-banner" id="sleepWarningBanner">
+    <span><i class="fa-solid fa-bed"></i> ⏰ PERINGATAN: SUDAH JAM 22.00 WIB — WAKTU WAJIB TIDUR UNTUK SEMUA ANGGOTA KELUARGA!</span>
+    <button class="pill-btn" style="background:#fff;color:#9e3030;" onclick="dismissSleepBanner()">Tutup</button>
+</div>
+
+<div class="app-container">
+    <!-- ================= DESKTOP VIEW ================= -->
+    <div class="desktop-wrapper">
+        <div class="browser-bar">
+            <div class="browser-dots"><span></span><span></span><span></span></div>
+            <div id="browserTitle">DEBESCO FAMILY Portal</div>
+            <div style="display:flex;align-items:center;gap:14px;"><span id="syncStatus" onclick="syncStatusClick()" title="Status sinkronisasi ke cloud" style="cursor:pointer;font-size:11px;"></span><div id="loginStatusBar"><i class="fa-solid fa-lock"></i> Belum Login</div></div>
+        </div>
+
+        <nav class="navbar">
+            <div class="brand" onclick="switchNav('Beranda', this)">
+                <i class="fa-solid fa-people-roof"></i>
+                <div>DEBESCO<br>FAMILY</div>
+            </div>
+            <ul class="nav-links">
+                <li><a class="active" onclick="switchNav('Beranda', this)"><i class="fa-solid fa-house"></i> Beranda</a></li>
+                <li><a onclick="openKegiatanModal()"><i class="fa-solid fa-calendar-check"></i> Kegiatan</a></li>
+                <li><a onclick="scrollToEl('kalenderSection')"><i class="fa-regular fa-calendar"></i> Kalender</a></li>
+                <li><a onclick="openExamModal()"><i class="fa-solid fa-book"></i> Jadwal Ujian</a></li>
+                <li><a onclick="scrollToEl('ekskulSection')"><i class="fa-solid fa-futbol"></i> Ekskul</a></li>
+                <li><a onclick="scrollToEl('galeriSection')"><i class="fa-regular fa-images"></i> Galeri</a></li>
+                <li><a onclick="scrollToEl('profilSection')"><i class="fa-solid fa-user-group"></i> Anggota</a></li>
+                <li><button class="btn-add-member" onclick="openMemberModalForAdd()"><i class="fa-solid fa-plus"></i> Tambah Anggota</button></li>
+                <li><button class="btn-emergency" onclick="openEmergencyModal()"><i class="fa-solid fa-triangle-exclamation"></i> DARURAT</button></li>
+            </ul>
+        </nav>
+
+        <div class="main-content">
+            <div class="left-col">
+                <div class="hero-banner">
+                    <img id="heroImage" src="https://images.unsplash.com/photo-1600585154340-be6161a56a0c?auto=format&fit=crop&w=900&q=60" alt="Foto Keluarga DebESCO">
+                    <div class="hero-overlay">
+                        <h1>Selamat Datang di<br>DEBESCO FAMILY!</h1>
+                        <p>Portal Kebersamaan & Komunikasi Keluarga Kita. Mudah, Cepat & Terhubung.</p>
+                        <div class="hero-actions">
+                            <button class="btn-hero" onclick="scrollToEl('kalenderSection')">Lihat Info Terbaru</button>
+                            <button class="btn-upload-cover" onclick="document.getElementById('coverUpload').click()">
+                                <i class="fa-solid fa-camera"></i> Edit Sampul / Ganti Foto Halaman
+                            </button>
+                            <input type="file" id="coverUpload" accept="image/*" style="display:none" onchange="handleCoverUpload(event)">
+                        </div>
+                    </div>
+                </div>
+
+                <div class="two-col-grid">
+                    <div>
+                        <div class="section-title" style="flex-wrap:wrap;">
+                            <span class="badge-num">1</span> Hub Izin WA (Custom)
+                            <div style="margin-left:auto;display:flex;gap:5px;">
+                                <button class="pill-btn" style="background:#f6dede;color:#9e3030;" onclick="clearAllIzin()" title="Hapus semua izin lama">
+                                    <i class="fa-solid fa-broom"></i> Bersihkan
+                                </button>
+                                <button class="pill-btn" style="background:#6b8e78;color:#fff;" onclick="openCustomIzinModal()">
+                                    <i class="fa-solid fa-plus"></i> Buat Izin Custom
+                                </button>
+                            </div>
+                        </div>
+                        <div class="izin-grid" id="izinGrid"></div>
+                    </div>
+
+                    <div>
+                        <div class="section-title" id="kalenderSection">
+                            <span class="badge-num">2</span> Kalender Keluarga (<span id="calYearSpan"></span>)
+                        </div>
+                        <div class="card kalender-card">
+                            <div class="cal-header">
+                                <button class="cal-nav-btn" onclick="changeMonth(-1)"><i class="fa-solid fa-chevron-left"></i></button>
+                                <span id="calMonthLabel"></span>
+                                <button class="cal-nav-btn" onclick="changeMonth(1)"><i class="fa-solid fa-chevron-right"></i></button>
+                            </div>
+                            <div class="cal-grid" id="calGrid"></div>
+                            <div class="cal-events" id="calEvents"></div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="galeri-section" id="galeriSection">
+                    <div class="section-title" style="margin-bottom:4px;">
+                        <span class="badge-num"><i class="fa-solid fa-images"></i></span> Galeri Kegiatan Keluarga
+                        <button class="pill-btn" style="margin-left:auto;background:#6b8e78;color:#fff;" onclick="document.getElementById('galeriUpload').click()">
+                            <i class="fa-solid fa-upload"></i> Tambah / Upload Foto
+                        </button>
+                        <input type="file" id="galeriUpload" accept="image/*" style="display:none" onchange="handleGalleryUpload(event)">
+                    </div>
+                    <div class="galeri-grid" id="galeriGrid"></div>
+                </div>
+            </div>
+
+            <div class="right-col">
+                <div class="clock-card">
+                    <div class="clock-time" id="digitalClock">00:00:00</div>
+                    <div class="clock-date" id="digitalDate">Senin, 1 Januari 2026</div>
+                    <div class="alarm-bar">
+                        <span><i class="fa-solid fa-bell"></i> Alarm Pengingat Salat & Tidur 22.00</span>
+                        <button id="alarmToggleBtn" onclick="toggleAlarm()">Aktifkan Alarm</button>
+                    </div>
+                </div>
+
+                <div class="salat-card">
+                    <div class="salat-header">
+                        <div>
+                            <h3>Jadwal Salat Pekanbaru</h3>
+                            <p>Klik waktu untuk mengatur pengingat</p>
+                        </div>
+                    </div>
+                    <div class="salat-list" id="salatList">
+                        <div class="salat-row" onclick="selectSalat(this, 'Subuh')"><span>Subuh</span><span>04:52 AM</span></div>
+                        <div class="salat-row active" onclick="selectSalat(this, 'Dzuhur')"><span>Dzuhur</span><span>12:15 PM</span></div>
+                        <div class="salat-row" onclick="selectSalat(this, 'Ashar')"><span>Ashar</span><span>15:28 PM</span></div>
+                        <div class="salat-row" onclick="selectSalat(this, 'Maghrib')"><span>Maghrib</span><span>18:19 PM</span></div>
+                        <div class="salat-row" onclick="selectSalat(this, 'Isya')"><span>Isya</span><span>19:30 PM</span></div>
+                    </div>
+                </div>
+
+                <div class="pelajaran-card">
+                    <div class="pelajaran-header">
+                        <h3>Jadwal Pelajaran (Senin–Jumat)</h3>
+                        <div class="tab-pills" id="pelajaranTabs">
+                            <button class="tab-pill active" onclick="switchSchedule('muhsin', this)">Muhsin</button>
+                            <button class="tab-pill" onclick="switchSchedule('alfaro', this)">Alfaro</button>
+                            <button class="tab-pill" onclick="switchSchedule('fatia', this)">Fatia</button>
+                        </div>
+                    </div>
+                    <table class="schedule-table">
+                        <thead>
+                            <tr>
+                                <th>Senin</th><th>Selasa</th><th>Rabu</th><th>Kamis</th><th>Jumat</th><th style="width:22px;"></th>
+                            </tr>
+                        </thead>
+                        <tbody id="scheduleBody"></tbody>
+                    </table>
+                    <button class="pill-btn" style="margin-top:8px;width:100%;justify-content:center;" onclick="addScheduleRow()">
+                        <i class="fa-solid fa-plus"></i> Tambah Baris Jadwal (Manual)
+                    </button>
+                </div>
+
+                <div class="ekskul-card" id="ekskulSection">
+                    <div class="pelajaran-header">
+                        <h3>Kegiatan Tambahan / Ekskul</h3>
+                        <div class="tab-pills" id="ekskulTabs">
+                            <button class="tab-pill active" onclick="switchEkskul('Muhsin', this)">Muhsin</button>
+                            <button class="tab-pill" onclick="switchEkskul('Alfaro', this)">Alfaro</button>
+                            <button class="tab-pill" onclick="switchEkskul('Fatia', this)">Fatia</button>
+                        </div>
+                    </div>
+                    <div style="display:flex;gap:6px;margin-bottom:6px;">
+                        <input type="text" id="newEkskulInput" placeholder="Contoh: Pramuka / Futsal / Les Musik" style="flex:1;padding:5px 8px;border-radius:8px;border:1px solid #d5c8b8;font-size:10px;">
+                        <button class="pill-btn" onclick="addEkskul()"><i class="fa-solid fa-plus"></i> Tambah</button>
+                    </div>
+                    <div class="ekskul-list" id="ekskulList"></div>
+                </div>
+
+                <div class="profil-section" id="profilSection">
+                    <div class="section-title" style="margin-bottom:4px;">
+                        <span class="badge-num">5</span> Profil Anggota Keluarga
+                    </div>
+                    <div class="profil-avatars" id="profilAvatars"></div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ================= MOBILE MOCKUP VIEW ================= -->
+    <div class="mobile-mockup">
+        <div class="phone-notch"><div class="notch-camera"></div></div>
+        <div class="mobile-header">
+            <h2>DEBESCO<br>FAMILY</h2>
+            <div class="mobile-header-icons">
+                <i class="fa-solid fa-bell" onclick="showToast('Notifikasi Keluarga: GPS Auto-Track & Firebase aktif')"></i>
+                <i class="fa-solid fa-bars" onclick="showToast('Menu Mobile Aktif')"></i>
+            </div>
+        </div>
+
+        <div class="mobile-body">
+            <div class="mobile-hero">
+                <img id="mobileHeroImage" src="https://images.unsplash.com/photo-1600585154340-be6161a56a0c?auto=format&fit=crop&w=900&q=60" alt="Foto Keluarga DebESCO">
+                <div class="mobile-hero-text">
+                    <h3>Selamat Datang di<br>DEBESCO FAMILY!</h3>
+                    <p>Pelacakan Lokasi & Komunikasi Keluarga Real-Time.</p>
+                </div>
+            </div>
+
+            <div class="wa-banner">
+                <div class="wa-banner-left">
+                    <div class="wa-icon"><i class="fa-brands fa-whatsapp"></i></div>
+                    <div>
+                        <strong style="display:block; font-size:10px;">Pesan Cepat WhatsApp</strong>
+                        <span style="color:var(--text-muted);">"Ayah, Ibu, kami sudah sampai"</span>
+                    </div>
+                </div>
+                <button class="pill-btn" onclick="sendQuickWA()">Kirim</button>
+            </div>
+
+            <div class="lokasi-card">
+                <h4>Peta Lokasi Keluarga</h4>
+                <div class="sub">Semua anggota terdeteksi via GPS & Google Maps</div>
+                <div id="familyMap" class="map-container"></div>
+                <button class="pill-btn" style="width:100%;justify-content:center;margin-bottom:6px;background:#6b8e78;color:#fff;" onclick="updateRealtimeGPS()">
+                    <i class="fa-solid fa-location-crosshairs"></i> Perbarui Lokasi GPS Real-Time
+                </button>
+                <button class="pill-btn" id="gpsToggleBtn" style="width:100%;justify-content:center;margin-bottom:6px;background:#5cb874;color:#fff;" onclick="toggleGPSAutoTracking()">
+                    <i class="fa-solid fa-satellite-dish"></i> Auto-Track GPS AKTIF ✓
+                </button>
+                <div id="familyMapList" style="font-size:9px; color:var(--text-muted);"></div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- ================= MODAL TAMBAH/EDIT ANGGOTA ================= -->
+<div class="modal-overlay" id="addMemberModal">
+    <div class="modal-box">
+        <h3 id="memberModalTitle">Tambah Anggota Keluarga</h3>
+        <input type="hidden" id="editMemberId">
+        <div class="modal-field">
+            <label>Nama Lengkap *</label>
+            <input type="text" id="newMemberName" placeholder="Contoh: Fatan">
+        </div>
+        <div class="modal-field">
+            <label>Email Gmail Anggota</label>
+            <input type="email" id="newMemberEmail" placeholder="Contoh: fatan.debessco@gmail.com">
+        </div>
+        <div class="modal-field">
+            <label>Peran / Urutan</label>
+            <input type="text" id="newMemberRole" placeholder="Contoh: Anak 4">
+        </div>
+        <div class="modal-field">
+            <label>Sekolah / Instansi</label>
+            <input type="text" id="newMemberSchool" placeholder="Contoh: SMP Negeri 1 Pekanbaru">
+        </div>
+        <div class="modal-field">
+            <label>Pekerjaan</label>
+            <input type="text" id="newMemberJob" placeholder="Contoh: Pelajar / PNS">
+        </div>
+        <div class="modal-field">
+            <label>Tanggal Lahir *</label>
+            <input type="date" id="newMemberBirth">
+        </div>
+        <div class="modal-actions">
+            <button class="pill-btn" style="background:#d9534f;color:#fff;display:none;" id="deleteMemberBtn" onclick="deleteCurrentMember()">Hapus</button>
+            <button class="pill-btn" onclick="closeModal('addMemberModal')">Batal</button>
+            <button class="pill-btn" style="background:#a98e78;color:#fff;" onclick="submitNewMember()">Simpan Anggota</button>
+        </div>
+    </div>
+</div>
+
+<!-- ================= MODAL IZIN CUSTOM ================= -->
+<div class="modal-overlay" id="customIzinModal">
+    <div class="modal-box">
+        <h3>Buat Permintaan Izin Custom</h3>
+        <div class="modal-field">
+            <label>Nama Anak</label>
+            <select id="customIzinChild">
+                <option value="Muhsin">Muhsin</option>
+                <option value="Alfaro">Alfaro</option>
+                <option value="Fatia">Fatia</option>
+            </select>
+        </div>
+        <div class="modal-field">
+            <label>Judul Izin</label>
+            <input type="text" id="customIzinTitle" placeholder="Contoh: Izin Les Renang Sore">
+        </div>
+        <div class="modal-field">
+            <label>Keterangan Tambahan</label>
+            <textarea id="customIzinDesc" rows="2" placeholder="Contoh: Pulang jam 17:30 dijemput"></textarea>
+        </div>
+        <div class="modal-actions">
+            <button class="pill-btn" onclick="closeModal('customIzinModal')">Batal</button>
+            <button class="pill-btn" style="background:#6b8e78;color:#fff;" onclick="submitCustomIzin()">Kirim Izin</button>
+        </div>
+    </div>
+</div>
+
+<!-- ================= MODAL KEGIATAN ================= -->
+<div class="modal-overlay" id="kegiatanModal">
+    <div class="modal-box">
+        <h3>Kegiatan Keluarga (Harian/Mingguan/Bulanan)</h3>
+        <div class="modal-field">
+            <label>Nama Kegiatan</label>
+            <input type="text" id="kegiatanName" placeholder="Contoh: Kerja Bakti / Rapat Keluarga">
+        </div>
+        <div class="modal-field">
+            <label>Frekuensi</label>
+            <select id="kegiatanFreq">
+                <option value="Harian">Harian</option>
+                <option value="Mingguan">Mingguan</option>
+                <option value="Bulanan">Bulanan</option>
+            </select>
+        </div>
+        <button class="pill-btn" style="background:#a98e78;color:#fff;width:100%;justify-content:center;padding:8px;" onclick="addKegiatan()">
+            <i class="fa-solid fa-plus"></i> Tambah Kegiatan
+        </button>
+        <div id="kegiatanList" style="margin-top:12px; display:flex; flex-direction:column; gap:8px; max-height:200px; overflow-y:auto;"></div>
+        <div class="modal-actions">
+            <button class="pill-btn" onclick="closeModal('kegiatanModal')">Tutup</button>
+        </div>
+    </div>
+</div>
+
+<!-- ================= MODAL DARURAT (WA ONLY) ================= -->
+<div class="modal-overlay" id="emergencyModal">
+    <div class="modal-box" style="border-top:6px solid #d9534f;">
+        <h3 style="color:#d9534f;"><i class="fa-solid fa-triangle-exclamation"></i> TOMBOL DARURAT KELUARGA</h3>
+        <p style="font-size:11px;color:var(--text-muted);margin-bottom:12px;">
+            Segera hubungi seluruh anggota keluarga via WhatsApp.
+        </p>
+        <div style="display:flex;flex-direction:column;gap:8px;">
+            <button class="pill-btn" style="background:#25D366;color:#fff;justify-content:center;padding:10px;" onclick="triggerEmergencyAll()">
+                <i class="fa-brands fa-whatsapp"></i> Kirim Sinyal Darurat ke WhatsApp Keluarga
+            </button>
+            <button class="pill-btn" style="justify-content:center;padding:8px;" onclick="waContact('Ayah', '6285264645354')">
+                <i class="fa-brands fa-whatsapp" style="color:#25D366;"></i> WhatsApp Ayah (085264645354)
+            </button>
+            <button class="pill-btn" style="justify-content:center;padding:8px;" onclick="waContact('Ibu', '6285263737900')">
+                <i class="fa-brands fa-whatsapp" style="color:#25D366;"></i> WhatsApp Ibu (085263737900)
+            </button>
+        </div>
+        <div class="modal-actions">
+            <button class="pill-btn" onclick="closeModal('emergencyModal')">Tutup</button>
+        </div>
+    </div>
+</div>
+
+<!-- ================= MODAL JADWAL UJIAN ================= -->
+<div class="modal-overlay" id="examModal">
+    <div class="modal-box">
+        <h3>Jadwal Ujian Sekolah Anak</h3>
+        <div class="modal-field">
+            <label>Pilih Anak</label>
+            <select id="examChildSelect" onchange="renderExamSchedule()">
+                <option value="Muhsin">Muhsin (SMP Negeri 1 Pekanbaru)</option>
+                <option value="Alfaro">Alfaro (SD / SMP)</option>
+                <option value="Fatia">Fatia (SD)</option>
+            </select>
+        </div>
+
+        <div style="background:#faf6f1;border:1px solid #eadcd0;border-radius:10px;padding:10px;margin-bottom:10px;">
+            <label style="font-size:11px;font-weight:600;color:#4b3e35;display:block;margin-bottom:6px;">+ Tambah Jadwal Ujian Baru</label>
+            <input type="text" id="examInputSubject" placeholder="Mata Pelajaran (cth: Matematika)" style="width:100%;padding:6px 8px;border:1px solid #d5c8b8;border-radius:6px;font-size:11px;margin-bottom:6px;">
+            <div style="display:flex;gap:6px;margin-bottom:6px;">
+                <input type="date" id="examInputDate" style="flex:1;padding:6px 8px;border:1px solid #d5c8b8;border-radius:6px;font-size:11px;">
+                <input type="text" id="examInputTime" placeholder="Jam (08:00-10:00)" style="flex:1;padding:6px 8px;border:1px solid #d5c8b8;border-radius:6px;font-size:11px;">
+            </div>
+            <button class="pill-btn" style="background:#6b8e78;color:#fff;width:100%;justify-content:center;" onclick="addExamItem()">
+                <i class="fa-solid fa-plus"></i> Tambah Ujian
+            </button>
+        </div>
+
+        <div id="examList" style="font-size:12px; display:flex; flex-direction:column; gap:6px; margin-top:10px;"></div>
+        <div class="modal-actions">
+            <button class="pill-btn" onclick="closeModal('examModal')">Tutup</button>
+        </div>
+    </div>
+</div>
+
+<!-- ================= MODAL WARNING JAM TIDUR ================= -->
+<div class="modal-overlay" id="sleepModal">
+    <div class="modal-box sleep-modal-box">
+        <div style="font-size:42px;margin-bottom:6px;">🛏️⏰</div>
+        <h3 style="color:#d9534f;">WAKTU WAJIB TIDUR MALAM (22.00 WIB)</h3>
+        <p style="font-size:12px;color:#555;margin-bottom:12px;">
+            Sudah jam 22.00 malam! Semua anggota keluarga <strong>DEBESCO FAMILY</strong> diwajibkan untuk tidur dan istirahat.
+            Peringatan ini tersinkron ke semua HP anggota keluarga.
+        </p>
+        <button class="pill-btn" style="background:#9e3030;color:#fff;width:100%;justify-content:center;padding:9px;" onclick="closeModal('sleepModal')">
+            Saya Mengerti & Segera Tidur
+        </button>
+    </div>
+</div>
+
+<!-- Popup Izin Masuk -->
+<div class="izin-popup-notif" id="izinPopup" style="display:none;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+        <strong style="font-size:12px;color:#3a322d;"><i class="fa-brands fa-whatsapp" style="color:#25D366;"></i> Permintaan Izin Baru</strong>
+        <span style="cursor:pointer;font-size:12px;" onclick="closeIzinPopup()">✕</span>
+    </div>
+    <p id="izinPopupText" style="font-size:11px;color:#555;margin-bottom:10px;"></p>
+    <div style="display:flex;gap:6px;">
+        <button class="pill-btn" style="background:#6b8e78;color:#fff;" onclick="handlePopupIzin('approved')">Setujui (Ayah/Ibu)</button>
+        <button class="pill-btn" style="background:#d9534f;color:#fff;" onclick="handlePopupIzin('rejected')">Tolak</button>
+    </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+    // ================= PENGATURAN KEAMANAN LOGIN =================
+    // Isi dengan alamat Gmail anggota keluarga yang BOLEH masuk, contoh:
+    //   const ALLOWED_EMAILS = ['ayah@gmail.com', 'ibu@gmail.com', 'muhsin@gmail.com'];
+    // Jika dikosongkan, SEMUA akun Google bisa masuk (kurang aman).
+    const ALLOWED_EMAILS = [];
+
+    // ================= PWA SERVICE WORKER & INSTALL PROMPT =================
+    let deferredInstallPrompt = null;
+
+    if ('serviceWorker' in navigator) {
+        window.addEventListener('load', () => {
+            navigator.serviceWorker.register('sw.js')
+                .then(() => console.log('✅ Service Worker terdaftar (PWA siap)'))
+                .catch((err) => console.warn('Service Worker gagal:', err));
+        });
+    }
+
+    window.addEventListener('beforeinstallprompt', (e) => {
+        e.preventDefault();
+        deferredInstallPrompt = e;
+        const btn = document.getElementById('installPwaBtn');
+        if (btn) btn.style.display = 'inline-flex';
+    });
+
+    function installPWA() {
+        if (deferredInstallPrompt) {
+            deferredInstallPrompt.prompt();
+            deferredInstallPrompt.userChoice.then((choice) => {
+                if (choice.outcome === 'accepted') {
+                    showToast('Aplikasi DEBESCO FAMILY berhasil diinstal di HP! 📲');
+                }
+                deferredInstallPrompt = null;
+                const btn = document.getElementById('installPwaBtn');
+                if (btn) btn.style.display = 'none';
+            });
+        } else {
+            showToast('Gunakan menu browser "Add to Home Screen / Install App" untuk memasang PWA.');
+        }
+    }
+
+    // Menjalankan fungsi setelah modul Firebase selesai dimuat
+    function whenFirebaseReady(cb) {
+        if (window.firebaseHelpers) cb();
+        else window.addEventListener('firebase-ready', cb, { once: true });
+    }
+
+    // ================= SINKRONISASI DATABASE REAL-TIME =================
+    const syncChannel = ('BroadcastChannel' in window) ? new BroadcastChannel('deb_family_sync') : null;
+    const DB_KEYS = [
+        'deb_members', 'deb_cover', 'deb_gallery', 'deb_schedules_v2',
+        'deb_ekskul', 'deb_izin', 'deb_exams', 'deb_cal_notes_v2',
+        'deb_kegiatan', 'deb_alarm', 'deb_sleep_ack', 'deb_locations'
+    ];
+
+    const DEFAULT_COVER_FALLBACK = 'https://images.unsplash.com/photo-1600585154340-be6161a56a0c?auto=format&fit=crop&w=900&q=60';
+
+    // ================= SINKRONISASI OTOMATIS KE CLOUD =================
+    // Lokasi (deb_locations) dikirim terpisah per anggota, sisanya dikirim otomatis
+    // (tertunda ~0,7 detik) hanya untuk bagian yang berubah.
+    const CLOUD_KEYS = DB_KEYS.filter(k => k !== 'deb_locations');
+    const lastSynced = {};      // key -> isi (bentuk stabil) yang sudah sama dengan cloud
+    let cloudLoaded = false;    // true setelah data cloud pertama berhasil diambil
+    let syncTimer = null;
+    let syncInFlight = false;
+    let syncAgain = false;
+    let syncErrorMessage = '';
+
+    function stableStringify(v) {
+        if (v === null || typeof v !== 'object') return JSON.stringify(v);
+        if (Array.isArray(v)) return '[' + v.map(stableStringify).join(',') + ']';
+        return '{' + Object.keys(v).sort().map(k => JSON.stringify(k) + ':' + stableStringify(v[k])).join(',') + '}';
+    }
+
+    function readLocal(k) {
+        const raw = localStorage.getItem(k);
+        if (raw === null) return undefined;
+        try { return JSON.parse(raw); } catch { return raw; }
+    }
+
+    function writeLocal(k, v) {
+        try { localStorage.setItem(k, typeof v === 'string' ? v : JSON.stringify(v)); }
+        catch (e) { console.warn('Gagal menulis localStorage', k, e); }
+    }
+
+    // Terapkan lokasi terbaru (deb_locations) ke data anggota
+    function applyLocationsToMembers() {
+        const locs = readLocal('deb_locations') || {};
+        members.forEach(m => {
+            const l = locs[m.id];
+            if (l && typeof l.lat === 'number' && typeof l.lng === 'number') {
+                m.lat = l.lat;
+                m.lng = l.lng;
+                m.loc = l.loc || m.loc;
+            }
+        });
+    }
+
+    function setSyncStatus(state, msg) {
+        syncErrorMessage = state === 'error' ? (msg || 'Sinkronisasi gagal.') : '';
+        const el = document.getElementById('syncStatus');
+        if (!el) return;
+        if (state === 'saving') {
+            el.innerHTML = '<i class="fa-solid fa-cloud-arrow-up"></i> Menyimpan...';
+            el.style.color = '#ffe9a8';
+        } else if (state === 'ok') {
+            el.innerHTML = '<i class="fa-solid fa-cloud"></i> Tersinkron ✓';
+            el.style.color = '#b8f5dc';
+        } else if (state === 'error') {
+            el.innerHTML = '<i class="fa-solid fa-triangle-exclamation"></i> Gagal sinkron (klik)';
+            el.style.color = '#ffb3b0';
+        } else {
+            el.innerHTML = '';
+        }
+    }
+
+    function syncStatusClick() {
+        if (syncErrorMessage) alert(syncErrorMessage);
+        scheduleCloudSync(0);
+    }
+
+    function describeSyncError(res) {
+        const code = (res && res.code) || 'unknown';
+        const detail = (res && res.message) || '';
+        switch (code) {
+            case 'permission-denied':
+                return 'Firestore menolak menyimpan data (permission-denied). Buka Firebase Console → Firestore Database → Rules, lalu izinkan pengguna yang sudah login membaca & menulis dokumen families/debessco_family.';
+            case 'unauthenticated':
+                return 'Sesi login Firebase habis. Klik Logout lalu login Google lagi.';
+            case 'unavailable':
+            case 'deadline-exceeded':
+                return 'Tidak bisa terhubung ke server Firebase. Periksa internet; perubahan akan dikirim otomatis saat tersambung.';
+            case 'resource-exhausted':
+                return 'Kuota Firebase habis (resource-exhausted). Cek penggunaan di Firebase Console.';
+            case 'invalid-argument':
+            case 'out-of-range':
+                return `Data tidak bisa disimpan (${code}). Kemungkinan dokumen terlalu besar (maks 1 MB), biasanya karena foto. ${detail}`.trim();
+            case 'firebase/not-ready':
+                return 'Firebase belum siap. Muat ulang halaman.';
+            default:
+                return `Gagal menyimpan ke cloud (${code}). ${detail}`.trim();
+        }
+    }
+
+    // Dipanggil setiap ada perubahan data. Jadwal simpan ke cloud dibuat otomatis.
+    function broadcastSync() {
+        try {
+            if (syncChannel) syncChannel.postMessage({ type: 'DB_UPDATED', time: Date.now() });
+        } catch (e) {}
+        scheduleCloudSync();
+    }
+
+    function scheduleCloudSync(delay = 700) {
+        if (!currentUser || !cloudLoaded) return;
+        if (!window.firebaseHelpers || !window.firebaseHelpers.isFirebaseConfigured) return;
+        setSyncStatus('saving');
+        clearTimeout(syncTimer);
+        syncTimer = setTimeout(flushCloudSync, delay);
+    }
+
+    async function flushCloudSync() {
+        clearTimeout(syncTimer);
+        if (!currentUser || !cloudLoaded || !window.firebaseHelpers) return;
+        if (syncInFlight) { syncAgain = true; return; }
+
+        const changed = {};
+        const changedStable = {};
+        CLOUD_KEYS.forEach(k => {
+            const v = readLocal(k);
+            if (v === undefined) return;
+            const st = stableStringify(v);
+            if (lastSynced[k] !== st) { changed[k] = v; changedStable[k] = st; }
+        });
+        if (Object.keys(changed).length === 0) { setSyncStatus('ok'); return; }
+
+        syncInFlight = true;
+        let res;
+        try {
+            res = await window.firebaseHelpers.saveFamilyData(changed);
+        } catch (e) {
+            res = { ok: false, code: 'unknown', message: e.message };
+        }
+        syncInFlight = false;
+
+        if (res.ok) {
+            const skipped = res.skipped || [];
+            Object.keys(changed).forEach(k => {
+                if (!skipped.includes(k)) lastSynced[k] = changedStable[k];
+            });
+            if (skipped.length) {
+                setSyncStatus('error', `Data ${skipped.join(', ')} terlalu besar untuk disimpan di cloud (maks sekitar 900 KB), biasanya karena foto yang disimpan langsung. Hapus beberapa foto galeri, atau pastikan upload ke Firebase Storage berhasil.`);
+            } else {
+                setSyncStatus('ok');
+            }
+        } else {
+            setSyncStatus('error', describeSyncError(res));
+            if (res.code !== 'permission-denied' && res.code !== 'unauthenticated') {
+                syncTimer = setTimeout(flushCloudSync, 20000);   // coba lagi otomatis
+            }
+        }
+        if (syncAgain) { syncAgain = false; scheduleCloudSync(300); }
+    }
+
+    // Kirim perubahan yang tertunda saat tab ditutup / pindah, atau internet kembali
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') flushCloudSync();
+    });
+    window.addEventListener('pagehide', () => { flushCloudSync(); });
+    window.addEventListener('online', () => scheduleCloudSync(0));
+
+    // Galat dari proses upload foto (Firebase Storage)
+    window.addEventListener('sync-error', (ev) => {
+        const d = (ev && ev.detail) || {};
+        if (d.kind === 'upload') {
+            setSyncStatus('error', `Upload foto ke Firebase Storage gagal (${d.code}). Foto hanya tersimpan sementara di perangkat ini. Buka Firebase Console → Storage → Rules dan izinkan pengguna yang login untuk menulis.`);
+            showToast('⚠️ Upload ke Storage gagal. Klik ikon sinkron di atas untuk detailnya.');
+        } else {
+            setSyncStatus('error', d.message || 'Sinkronisasi gagal.');
+        }
+    });
+
+    // Terapkan data dari cloud ke perangkat ini
+    function applyCloudPayload(payload, opts = {}) {
+        if (!payload || typeof payload !== 'object') return;
+        const initial = !!opts.initial;
+        const prevIzinIds = new Set((readLocal('deb_izin') || []).map(i => i.id));
+        let dataChanged = false;
+        let locChanged = false;
+
+        DB_KEYS.forEach(k => {
+            if (!(k in payload)) return;
+            const cloudVal = payload[k];
+            const cloudStable = stableStringify(cloudVal);
+            const localVal = readLocal(k);
+            const localStable = localVal === undefined ? undefined : stableStringify(localVal);
+
+            if (k === 'deb_locations') {
+                if (localStable !== cloudStable) { writeLocal(k, cloudVal); locChanged = true; }
+                return;
+            }
+            // Ada perubahan lokal yang belum terkirim: jangan ditimpa data cloud yang lebih lama
+            if (!initial && localStable !== undefined && localStable !== lastSynced[k]) return;
+
+            lastSynced[k] = cloudStable;
+            if (localStable !== cloudStable) { writeLocal(k, cloudVal); dataChanged = true; }
+        });
+
+        if (dataChanged) {
+            reloadAllFromStorage();
+            if (!initial) {
+                showToast('🔄 Data keluarga diperbarui dari perangkat lain!');
+                if (isParent() && ('deb_izin' in payload)) {
+                    const fresh = izinList.filter(i => !prevIzinIds.has(i.id) && i.status === 'MENUNGGU PERSETUJUAN');
+                    if (fresh.length) showIzinPopup(fresh[0]);
+                }
+            }
+        } else if (locChanged) {
+            applyLocationsToMembers();
+            renderMapMarkers();
+        }
+    }
+
+    function reloadAllFromStorage() {
+        members = JSON.parse(localStorage.getItem('deb_members')) || defaultMembers;
+        applyLocationsToMembers();
+        coverImg = localStorage.getItem('deb_cover') || DEFAULT_COVER_FALLBACK;
+        gallery = JSON.parse(localStorage.getItem('deb_gallery')) || defaultGallery;
+        schedules = JSON.parse(localStorage.getItem('deb_schedules_v2')) || defaultSchedules;
+        ekskulData = JSON.parse(localStorage.getItem('deb_ekskul')) || defaultEkskul;
+        izinList = JSON.parse(localStorage.getItem('deb_izin')) || defaultIzin;
+        examData = JSON.parse(localStorage.getItem('deb_exams')) || defaultExams;
+        calendarNotes = JSON.parse(localStorage.getItem('deb_cal_notes_v2')) || {};
+        kegiatanList = JSON.parse(localStorage.getItem('deb_kegiatan')) || defaultKegiatan;
+        alarmEnabled = localStorage.getItem('deb_alarm') === 'true';
+
+        applyCoverImage();
+        renderIzinCards();
+        renderMembers();
+        renderCalendar();
+        renderGallery();
+        renderKegiatanList();
+        renderEkskulList();
+        if (typeof currentScheduleChild !== 'undefined' && currentScheduleChild) renderScheduleTable();
+        renderMapMarkers();
+        if (alarmEnabled) {
+            document.getElementById('alarmToggleBtn').textContent = 'Alarm Aktif ✓';
+            document.getElementById('alarmToggleBtn').classList.add('active-alarm');
+        }
+    }
+
+    if (syncChannel) {
+        syncChannel.onmessage = () => {
+            reloadAllFromStorage();
+            showToast('🔄 Data keluarga tersinkron dari perangkat lain!');
+        };
+    }
+    window.addEventListener('storage', () => reloadAllFromStorage());
+
+    // ================= DEFAULT DATA =================
+    const defaultMembers = [
+        { id: 'ayah', name: 'Ayah', email: 'debessco.family@gmail.com', role: 'Kepala Keluarga', school: '-', job: 'Pekerja Swasta', birth: '1980-05-12', img: 'https://i.pravatar.cc/100?img=60', lat: -0.5071, lng: 101.4478, loc: 'Kantor / Jl. Sudirman' },
+        { id: 'ibu', name: 'Ibu', email: 'ibu.debessco@gmail.com', role: 'Ibu Rumah Tangga', school: '-', job: 'Ibu Rumah Tangga', birth: '1983-08-20', img: 'https://i.pravatar.cc/100?img=47', lat: -0.5105, lng: 101.4520, loc: 'Rumah - Jl. Sudirman No. 45' },
+        { id: 'muhsin', name: 'Muhsin', email: 'muhsin.debessco@gmail.com', role: 'Anak 1', school: 'SMP Negeri 1 Pekanbaru', job: 'Pelajar', birth: '2010-12-28', img: 'https://i.pravatar.cc/100?img=33', lat: -0.4950, lng: 101.4390, loc: 'SMP Negeri 1 Pekanbaru' },
+        { id: 'alfaro', name: 'Alfaro', email: 'alfaro.debessco@gmail.com', role: 'Anak 2', school: 'SMP / SD Alfaro', job: 'Pelajar', birth: '2013-04-15', img: 'https://i.pravatar.cc/100?img=52', lat: -0.5200, lng: 101.4600, loc: 'Bimbel & Sekolah Alfaro' },
+        { id: 'fatia', name: 'Fatia', email: 'fatia.debessco@gmail.com', role: 'Anak 3', school: 'SD Islam Terpadu Pekanbaru', job: 'Pelajar', birth: '2016-09-05', img: 'https://i.pravatar.cc/100?img=45', lat: -0.5002, lng: 101.4555, loc: 'SD Islam Terpadu Pekanbaru' }
+    ];
+
+    const defaultGallery = [
+        { img: 'https://images.unsplash.com/photo-1511895426328-dc8714191300?auto=format&fit=crop&w=400&q=60', caption: 'Liburan Keluarga' },
+        { img: 'https://images.unsplash.com/photo-1542038784456-1ea8e935640e?auto=format&fit=crop&w=400&q=60', caption: 'Makan Malam Bersama' }
+    ];
+
+    const defaultSchedules = {
+        muhsin: [
+            { sen: '07:15 Upacara', sel: '07:15 B. Inggris', rab: '07:15 PAI', kam: '07:15 Matematika', jum: '07:15 Olahraga' },
+            { sen: '08:30 Matematika', sel: '08:30 IPA', rab: '08:30 IPS', kam: '08:30 Peng.alam', jum: '08:30 Seni Budaya' },
+            { sen: '09:45 B. Indo', sel: '09:45 Seni', rab: '09:45 PJOK', kam: '09:45 Komputer', jum: '09:45 Pramuka' }
+        ],
+        alfaro: [
+            { sen: '07:15 Apel Pagi', sel: '07:15 B. Inggris', rab: '07:15 Matematika', kam: '07:15 Seni Budaya', jum: '07:15 PJOK' },
+            { sen: '08:30 IPA', sel: '08:30 IPS', rab: '08:30 B. Indo', kam: '08:30 PJOK', jum: '08:30 Pramuka' },
+            { sen: '09:45 PAI', sel: '09:45 Komputer', rab: '09:45 Prakarya', kam: '09:45 B. Daerah', jum: '09:45 Jumat Bersih' }
+        ],
+        fatia: [
+            { sen: '07:15 Doa Pagi', sel: '07:15 Baca Tulis', rab: '07:15 Matematika', kam: '07:15 Agama', jum: '07:15 Senam' },
+            { sen: '08:30 Bahasa Indonesia', sel: '08:30 Sains', rab: '08:30 Menggambar', kam: '08:30 B. Inggris', jum: '08:30 Mengaji' },
+            { sen: '09:45 Olahraga', sel: '09:45 Musik', rab: '09:45 IPS', kam: '09:45 Prakarya', jum: '09:45 Tari' }
+        ]
+    };
+
+    const defaultEkskul = {
+        Muhsin: ['Pramuka (Jumat)', 'Futsal (Sabtu)'],
+        Alfaro: ['Pramuka Siaga (Jumat)', 'Renang (Minggu)'],
+        Fatia: ['Tari & Menari (Rabu)', 'Mengaji (Senin & Kamis)']
+    };
+
+    const defaultIzin = [];
+
+    const defaultExams = {
+        Muhsin: [
+            { subject: 'Matematika', date: '2026-06-10', time: '07:30 - 09:30' },
+            { subject: 'IPA Terpadu', date: '2026-06-11', time: '07:30 - 09:30' },
+            { subject: 'Bahasa Inggris', date: '2026-06-12', time: '07:30 - 09:00' },
+            { subject: 'Bahasa Indonesia', date: '2026-06-13', time: '07:30 - 09:30' }
+        ],
+        Alfaro: [
+            { subject: 'PJOK', date: '2026-06-10', time: '08:00 - 09:00' },
+            { subject: 'IPS', date: '2026-06-11', time: '08:00 - 09:00' },
+            { subject: 'Seni Budaya', date: '2026-06-12', time: '08:00 - 09:00' }
+        ],
+        Fatia: [
+            { subject: 'Baca Tulis', date: '2026-06-10', time: '08:00 - 09:00' },
+            { subject: 'Menggambar & Prakarya', date: '2026-06-11', time: '08:00 - 09:00' }
+        ]
+    };
+
+    const defaultKegiatan = [
+        { id: 1, name: 'Sarapan & Doa Pagi Bersama', freq: 'Harian' },
+        { id: 2, name: 'Kerja Bakti & Bersih-bersih Rumah', freq: 'Mingguan' },
+        { id: 3, name: 'Arisan & Evaluasi Keuangan Keluarga', freq: 'Bulanan' }
+    ];
+
+    let members = JSON.parse(localStorage.getItem('deb_members')) || defaultMembers;
+    let coverImg = localStorage.getItem('deb_cover') || DEFAULT_COVER_FALLBACK;
+    let gallery = JSON.parse(localStorage.getItem('deb_gallery')) || defaultGallery;
+    let schedules = JSON.parse(localStorage.getItem('deb_schedules_v2')) || defaultSchedules;
+    let ekskulData = JSON.parse(localStorage.getItem('deb_ekskul')) || defaultEkskul;
+    let izinList = JSON.parse(localStorage.getItem('deb_izin')) || defaultIzin;
+    let examData = JSON.parse(localStorage.getItem('deb_exams')) || defaultExams;
+    let calendarNotes = JSON.parse(localStorage.getItem('deb_cal_notes_v2')) || {};
+    let kegiatanList = JSON.parse(localStorage.getItem('deb_kegiatan')) || defaultKegiatan;
+    let alarmEnabled = localStorage.getItem('deb_alarm') === 'true';
+    let currentUser = null;
+
+    // ================= LOGIN MANUAL GOOGLE + PILIH PERAN (AYAH/IBU/ANAK) =================
+    let selectedLoginRole = 'Ayah';
+    let loginBusy = false;
+    let cloudUnsubscribe = null;
+
+    function selectLoginRole(role) {
+        selectedLoginRole = role;
+        document.querySelectorAll('.login-role-btn').forEach(b => b.classList.remove('active'));
+        if (role === 'Ayah') document.getElementById('roleBtnAyah').classList.add('active');
+        if (role === 'Ibu') document.getElementById('roleBtnIbu').classList.add('active');
+        if (role === 'Anak') document.getElementById('roleBtnAnak').classList.add('active');
+
+        document.getElementById('anakSelectWrap').style.display = (role === 'Anak') ? 'block' : 'none';
+    }
+
+    function checkLoginGate() {
+        // TIDAK ADA AUTO-LOGIN: Selalu tampilkan gerbang login saat halaman dibuka
+        currentUser = null;
+        const gate = document.getElementById('loginGate');
+        gate.style.display = 'flex';
+        document.getElementById('loginStatusBar').innerHTML = `<i class="fa-solid fa-lock"></i> Belum Login`;
+    }
+
+    function showLoginError(msg) {
+        const el = document.getElementById('loginError');
+        if (!el) return;
+        el.textContent = msg || '';
+        el.style.display = msg ? 'block' : 'none';
+    }
+
+    function setLoginBusy(busy) {
+        loginBusy = busy;
+        const btn = document.getElementById('googleLoginBtn');
+        if (!btn) return;
+        btn.disabled = busy;
+        btn.innerHTML = busy
+            ? '<i class="fa-solid fa-spinner fa-spin"></i> Membuka Google...'
+            : '<i class="fa-brands fa-google"></i> Login Manual dengan Akun Google';
+    }
+
+    function describeAuthError(res) {
+        const host = location.hostname || '(kosong)';
+        switch (res && res.code) {
+            case 'auth/unauthorized-domain':
+                return `Domain "${host}" belum diizinkan di Firebase. Buka Firebase Console → Authentication → Settings → Authorized domains, lalu tambahkan "${host}".`;
+            case 'auth/operation-not-allowed':
+                return 'Login Google belum diaktifkan. Buka Firebase Console → Authentication → Sign-in method, lalu aktifkan Google.';
+            case 'auth/popup-closed-by-user':
+            case 'auth/cancelled-popup-request':
+                return 'Login dibatalkan. Silakan coba lagi.';
+            case 'auth/network-request-failed':
+                return 'Koneksi internet bermasalah. Periksa jaringan lalu coba lagi.';
+            case 'auth/too-many-requests':
+                return 'Terlalu banyak percobaan. Tunggu beberapa menit lalu coba lagi.';
+            case 'auth/web-storage-unsupported':
+                return 'Browser memblokir penyimpanan/cookie. Aktifkan cookie dan jangan pakai mode privat.';
+            case 'auth/invalid-api-key':
+            case 'auth/api-key-not-valid.-please-pass-a-valid-api-key.':
+                return 'API key Firebase tidak valid. Periksa firebaseConfig di file ini.';
+            case 'firebase/not-ready':
+                return 'Firebase belum siap. Tunggu sebentar atau muat ulang halaman.';
+            default:
+                return `Login gagal (${(res && res.code) || 'tidak diketahui'}). ${(res && res.message) || ''}`.trim();
+        }
+    }
+
+    async function manualGoogleLogin() {
+        if (loginBusy) return;
+        showLoginError('');
+
+        // Login Google tidak bisa jalan dari file lokal
+        if (location.protocol === 'file:') {
+            showLoginError('Login Google tidak bisa dijalankan dari file lokal (file://). Buka lewat alamat https:// (mis. Firebase Hosting) atau http://localhost.');
+            return;
+        }
+        if (!window.firebaseHelpers) {
+            showLoginError('Firebase belum selesai dimuat. Periksa koneksi internet lalu muat ulang halaman.');
+            return;
+        }
+        if (!window.firebaseHelpers.isFirebaseConfigured) {
+            showLoginError('Firebase belum dikonfigurasi (firebaseConfig masih berisi nilai GANTI).');
+            return;
+        }
+
+        const role = selectedLoginRole;
+        const childName = role === 'Anak' ? (document.getElementById('loginChildName').value || 'Muhsin') : null;
+        const selection = { role, childName };
+
+        // Simpan pilihan peran, dipakai juga jika login lewat redirect
+        try { sessionStorage.setItem('deb_pending_login', JSON.stringify(selection)); } catch (e) {}
+
+        setLoginBusy(true);
+        // Dipanggil langsung dari klik (tanpa await sebelumnya) agar popup tidak diblokir
+        const res = await window.firebaseHelpers.googleLogin();
+
+        if (res.ok) {
+            await finishGoogleLogin(res.user, selection);
+        } else if (res.redirecting) {
+            // Halaman akan pindah ke Google, hasilnya diproses saat halaman dimuat ulang
+        } else {
+            try { sessionStorage.removeItem('deb_pending_login'); } catch (e) {}
+            setLoginBusy(false);
+            showLoginError(describeAuthError(res));
+        }
+    }
+
+    async function finishGoogleLogin(gUser, selection) {
+        try { sessionStorage.removeItem('deb_pending_login'); } catch (e) {}
+        const email = gUser.email || '';
+
+        // Cek daftar email yang diizinkan (jika diisi)
+        if (ALLOWED_EMAILS.length > 0) {
+            const allowed = ALLOWED_EMAILS.map(e => e.toLowerCase());
+            if (!allowed.includes(email.toLowerCase())) {
+                await window.firebaseHelpers.logout();
+                setLoginBusy(false);
+                showLoginError(`Akun ${email} tidak terdaftar sebagai anggota keluarga.`);
+                return;
+            }
+        }
+
+        const role = selection.role;
+        const name = role === 'Anak' ? (selection.childName || 'Muhsin') : role;
+        setLoginBusy(false);
+        showLoginError('');
+        await completeManualLogin(email, name, role);
+    }
+
+    // Kaitkan email Google asli dengan anggota yang dipilih (supaya GPS & penanda "login" benar)
+    function bindMemberEmail(email, name, role) {
+        let m = null;
+        if (role === 'Ayah') m = members.find(x => x.id === 'ayah');
+        else if (role === 'Ibu') m = members.find(x => x.id === 'ibu');
+        else m = members.find(x => x.name.toLowerCase() === name.toLowerCase());
+
+        if (m && email && (m.email || '').toLowerCase() !== email.toLowerCase()) {
+            m.email = email;
+            try { localStorage.setItem('deb_members', JSON.stringify(members)); } catch {}
+        }
+    }
+
+    function startCloudSubscription() {
+        if (cloudUnsubscribe || !window.firebaseHelpers) return;
+        const unsub = window.firebaseHelpers.subscribeFamilyData(
+            (cloudData, meta) => {
+                if (!currentUser) return;
+                if (!cloudLoaded) {
+                    // Abaikan kabar kosong dari cache saat offline, supaya data cloud tidak tertimpa
+                    if (meta && meta.fromCache) return;
+                    cloudLoaded = true;
+                    applyCloudPayload(cloudData || {}, { initial: true });
+                    scheduleCloudSync(0);
+                } else if (cloudData) {
+                    applyCloudPayload(cloudData);
+                }
+            },
+            (err) => {
+                setSyncStatus('error', describeSyncError({ code: err && err.code, message: err && err.message }));
+            }
+        );
+        if (typeof unsub === 'function') cloudUnsubscribe = unsub;
+    }
+
+    async function completeManualLogin(email, name, role) {
+        currentUser = { email, name, role, loggedAt: Date.now() };
+        localStorage.setItem('deb_login_session', JSON.stringify(currentUser));
+        document.getElementById('loginGate').style.display = 'none';
+
+        cloudLoaded = false;
+        Object.keys(lastSynced).forEach(k => delete lastSynced[k]);
+
+        // 1) Ambil data cloud lebih dulu agar data di cloud tidak tertimpa data lokal/default
+        if (window.firebaseHelpers && window.firebaseHelpers.loadFamilyDataOnce) {
+            setSyncStatus('saving');
+            const res = await window.firebaseHelpers.loadFamilyDataOnce();
+            if (res.ok) {
+                applyCloudPayload(res.data || {}, { initial: true });
+                cloudLoaded = true;
+                setSyncStatus('ok');
+            } else {
+                setSyncStatus('error', describeSyncError(res));
+            }
+        }
+
+        // 2) Kaitkan email Google & perbarui tampilan
+        bindMemberEmail(email, name, role);
+        updateLoginStatusBar();
+        renderMembers();
+
+        // 3) Mulai sinkron real-time & kirim perubahan lokal (jika cloud sudah terbaca)
+        startCloudSubscription();
+        if (cloudLoaded) scheduleCloudSync(0);
+
+        showToast(`Selamat datang, ${name}! Login sebagai ${role} via ${email} ✅`);
+        startAutoGPSTracking();
+        checkPendingIzinPopup();
+    }
+
+    async function logoutUser() {
+        // kirim dulu perubahan yang belum tersimpan sebelum keluar
+        try { await flushCloudSync(); } catch (e) {}
+        currentUser = null;
+        localStorage.removeItem('deb_login_session');
+        if (cloudUnsubscribe) { try { cloudUnsubscribe(); } catch (e) {} cloudUnsubscribe = null; }
+        cloudLoaded = false;
+        clearTimeout(syncTimer);
+        Object.keys(lastSynced).forEach(k => delete lastSynced[k]);
+        setSyncStatus('idle');
+        popupIzinId = null;
+        document.getElementById('izinPopup').style.display = 'none';
+        if (window.firebaseHelpers && window.firebaseHelpers.logout) {
+            window.firebaseHelpers.logout();
+        }
+        if (gpsWatchId !== null) {
+            navigator.geolocation.clearWatch(gpsWatchId);
+            gpsWatchId = null;
+            gpsAutoActive = false;
+        }
+        setLoginBusy(false);
+        showLoginError('');
+        document.getElementById('loginGate').style.display = 'flex';
+        document.getElementById('loginStatusBar').innerHTML = `<i class="fa-solid fa-lock"></i> Belum Login`;
+        showToast('Anda telah logout. Silakan login manual kembali.');
+    }
+
+    function updateLoginStatusBar() {
+        if (!currentUser) return;
+        const roleBadge = currentUser.role || 'Anggota';
+        document.getElementById('loginStatusBar').innerHTML =
+            `<i class="fa-solid fa-circle-check" style="color:#50e3c2;"></i> ${currentUser.name} [${roleBadge}] • <span style="text-decoration:underline;cursor:pointer;" onclick="logoutUser()">Logout</span>`;
+    }
+
+    // ================= TOAST =================
+    let toastTimeout;
+    function showToast(msg) {
+        const t = document.getElementById('toast');
+        t.textContent = msg;
+        t.classList.add('show');
+        clearTimeout(toastTimeout);
+        toastTimeout = setTimeout(() => t.classList.remove('show'), 2800);
+    }
+
+    // ================= COVER / SAMPUL =================
+    function applyCoverImage() {
+        const hero = document.getElementById('heroImage');
+        const mHero = document.getElementById('mobileHeroImage');
+        if (hero) hero.src = coverImg || DEFAULT_COVER_FALLBACK;
+        if (mHero) mHero.src = coverImg || DEFAULT_COVER_FALLBACK;
+    }
+    async function handleCoverUpload(e) {
+        const file = e.target.files[0];
+        if (!file) return;
+        showToast('Mengunggah sampul ke Firebase Storage...');
+        const downloadURL = await window.firebaseHelpers.uploadFileToStorage(file, 'cover');
+        coverImg = downloadURL;
+        try { localStorage.setItem('deb_cover', coverImg); } catch {}
+        applyCoverImage();
+        broadcastSync();
+        showToast('Sampul/background halaman berhasil diganti & tersinkron! 🖼️');
+        e.target.value = '';
+    }
+
+    // ================= NAVIGASI & MODAL =================
+    function switchNav(page, el) {
+        document.querySelectorAll('.nav-links a').forEach(a => a.classList.remove('active'));
+        if (el && el.tagName === 'A') el.classList.add('active');
+        document.getElementById('browserTitle').textContent = `DEBESCO FAMILY - ${page}`;
+        showToast(`Beranda: ${page}`);
+    }
+    function scrollToEl(id) { document.getElementById(id).scrollIntoView({ behavior: 'smooth', block: 'center' }); }
+    function openModal(id) { document.getElementById(id).classList.add('open'); }
+    function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+
+    // ================= HUB IZIN WA (CUSTOM + TOMBOL CLOSE) =================
+    function renderIzinCards() {
+        const grid = document.getElementById('izinGrid');
+        grid.innerHTML = '';
+
+        if (izinList.length === 0) {
+            const emptyCard = document.createElement('div');
+            emptyCard.className = 'card';
+            emptyCard.style.gridColumn = '1 / -1';
+            emptyCard.innerHTML = `
+                <div style="text-align:center;font-size:11px;color:var(--text-muted);padding:8px;">
+                    Belum ada permintaan izin custom dari anak.<br>
+                    Klik <strong>+ Buat Izin Custom</strong> untuk mengirim permintaan izin.
+                </div>
+            `;
+            grid.appendChild(emptyCard);
+        }
+
+        izinList.forEach((item) => {
+            const card = document.createElement('div');
+            card.className = 'card izin-card';
+            card.dataset.id = item.id;
+
+            const statusClass = item.status.includes('DISETUJUI') ? 'approved' : (item.status.includes('DITOLAK') ? 'rejected' : '');
+            const dotClass = item.status.includes('DITOLAK') ? 'rejected' : '';
+
+            card.innerHTML = `
+                <button class="izin-close-btn" title="Tutup / Hapus izin ini" onclick="removeIzin(${item.id})">✕</button>
+                <div class="top-row">
+                    <img src="https://i.pravatar.cc/100?u=${encodeURIComponent(item.person)}" alt="${item.person}" class="avatar-sm">
+                    <div class="izin-info">
+                        <h4>${item.title}</h4>
+                        <p>${item.person} (${item.time})</p>
+                    </div>
+                    <i class="fa-solid fa-circle-check status-dot ${dotClass}"></i>
+                </div>
+                <div class="izin-status ${statusClass}">${item.status}</div>
+                <div class="izin-actions">
+                    <button class="pill-btn" onclick="detailIzin(${item.id})">Detail</button>
+                    <button class="pill-btn" style="background:#dcebe1;color:#2e6b46;" onclick="voteIzin(${item.id}, 'ayah', 'approved')">Ayah ✓</button>
+                    <button class="pill-btn" style="background:#f6dede;color:#9e3030;" onclick="voteIzin(${item.id}, 'ayah', 'rejected')">Ayah ✕</button>
+                    <button class="pill-btn" style="background:#dcebe1;color:#2e6b46;" onclick="voteIzin(${item.id}, 'ibu', 'approved')">Ibu ✓</button>
+                    <button class="pill-btn" style="background:#f6dede;color:#9e3030;" onclick="voteIzin(${item.id}, 'ibu', 'rejected')">Ibu ✕</button>
+                </div>
+            `;
+            grid.appendChild(card);
+        });
+
+        const kontak = document.createElement('div');
+        kontak.className = 'card kontak-card';
+        kontak.style.gridColumn = '1 / -1';
+        kontak.innerHTML = `
+            <div>
+                <h3>3. Direktori Kontak Darurat (WhatsApp)</h3>
+                <div class="sub">Klik untuk langsung chat WhatsApp</div>
+            </div>
+            <div class="kontak-person" onclick="waContact('Ayah', '6285264645354')">
+                <div class="phone-icon" style="background:#d5f0dc;color:#25D366;"><i class="fa-brands fa-whatsapp"></i></div>
+                <div>
+                    <h4 style="font-size:12px;">Ayah (WhatsApp)</h4>
+                    <p style="font-size:10px; color:var(--text-muted);">085264645354</p>
+                </div>
+            </div>
+            <div class="kontak-person" onclick="waContact('Ibu', '6285263737900')">
+                <div class="phone-icon" style="background:#d5f0dc;color:#25D366;"><i class="fa-brands fa-whatsapp"></i></div>
+                <div>
+                    <h4 style="font-size:12px;">Ibu (WhatsApp)</h4>
+                    <p style="font-size:10px; color:var(--text-muted);">085263737900</p>
+                </div>
+            </div>
+        `;
+        grid.appendChild(kontak);
+    }
+
+    function removeIzin(id) {
+        izinList = izinList.filter(i => i.id !== id);
+        localStorage.setItem('deb_izin', JSON.stringify(izinList));
+        renderIzinCards();
+        broadcastSync();
+        showToast('Kartu izin ditutup & dihapus dari daftar. 🗑️');
+    }
+
+    function clearAllIzin() {
+        if (izinList.length === 0) { showToast('Tidak ada data izin untuk dihapus.'); return; }
+        if (!confirm('Hapus semua daftar izin yang ada di beranda?')) return;
+        izinList = [];
+        localStorage.setItem('deb_izin', JSON.stringify(izinList));
+        renderIzinCards();
+        broadcastSync();
+        showToast('Semua daftar izin berhasil dibersihkan! 🧹');
+    }
+
+    function detailIzin(id) {
+        const item = izinList.find(i => i.id === id);
+        if (!item) return;
+        alert(`DETAIL IZIN WA\n\nJudul: ${item.title}\nPengaju: ${item.person}\nWaktu: ${item.time}\nKeterangan: ${item.desc}\nStatus: ${item.status}\nPersetujuan Ayah: ${item.ayah}\nPersetujuan Ibu: ${item.ibu}`);
+    }
+
+    function voteIzin(id, parent, decision) {
+        if (currentUser && currentUser.role === 'Anak') {
+            showToast('⚠️ Hanya Ayah atau Ibu yang dapat menyetujui/menolak izin.');
+            return;
+        }
+        const item = izinList.find(i => i.id === id);
+        if (!item) return;
+        item[parent] = decision;
+        const parentLabel = parent === 'ayah' ? 'Ayah' : 'Ibu';
+
+        if (decision === 'approved') {
+            item.status = `DISETUJUI OLEH ${parentLabel.toUpperCase()}`;
+            showToast(`${parentLabel} menyetujui izin "${item.title}" ✅`);
+        } else {
+            item.status = `DITOLAK OLEH ${parentLabel.toUpperCase()}`;
+            showToast(`${parentLabel} menolak izin "${item.title}" ❌`);
+        }
+        localStorage.setItem('deb_izin', JSON.stringify(izinList));
+        renderIzinCards();
+        broadcastSync();
+    }
+
+    function openCustomIzinModal() {
+        if (currentUser && currentUser.role === 'Anak') {
+            const sel = document.getElementById('customIzinChild');
+            if (sel) sel.value = currentUser.name;
+        }
+        openModal('customIzinModal');
+    }
+
+    function submitCustomIzin() {
+        const child = document.getElementById('customIzinChild').value;
+        const title = document.getElementById('customIzinTitle').value.trim();
+        const desc = document.getElementById('customIzinDesc').value.trim() || 'Tanpa keterangan tambahan';
+        if (!title) { showToast('Judul izin harus diisi!'); return; }
+
+        izinList.unshift({
+            id: Date.now(), person: child, title, time: 'Baru saja', desc,
+            status: 'MENUNGGU PERSETUJUAN', ayah: 'pending', ibu: 'pending'
+        });
+        localStorage.setItem('deb_izin', JSON.stringify(izinList));
+        renderIzinCards();
+        broadcastSync();
+        closeModal('customIzinModal');
+        document.getElementById('customIzinTitle').value = '';
+        document.getElementById('customIzinDesc').value = '';
+        showToast(`Permintaan izin "${title}" dari ${child} tampil di beranda & tersinkron! 📲`);
+    }
+
+    // ================= POPUP PERMINTAAN IZIN (hanya untuk Ayah/Ibu, hanya izin nyata) =================
+    let popupIzinId = null;
+
+    function isParent() {
+        return !!currentUser && (currentUser.role === 'Ayah' || currentUser.role === 'Ibu');
+    }
+
+    function getSeenIzin() {
+        try { return JSON.parse(localStorage.getItem('deb_izin_popup_seen') || '[]'); } catch { return []; }
+    }
+
+    function markIzinSeen(id) {
+        const seen = getSeenIzin();
+        if (!seen.includes(id)) {
+            seen.push(id);
+            try { localStorage.setItem('deb_izin_popup_seen', JSON.stringify(seen.slice(-100))); } catch {}
+        }
+    }
+
+    function showIzinPopup(item) {
+        if (!item || !isParent()) return;
+        popupIzinId = item.id;
+        const text = document.getElementById('izinPopupText');
+        text.textContent = '';
+        const who = document.createElement('strong');
+        who.textContent = item.person;
+        text.appendChild(who);
+        text.appendChild(document.createTextNode(` meminta izin: "${item.title} — ${item.desc}"`));
+        document.getElementById('izinPopup').style.display = 'block';
+    }
+
+    function closeIzinPopup() {
+        if (popupIzinId !== null) markIzinSeen(popupIzinId);
+        popupIzinId = null;
+        document.getElementById('izinPopup').style.display = 'none';
+    }
+
+    // Saat login: tampilkan izin yang masih menunggu dan belum pernah ditampilkan di perangkat ini
+    function checkPendingIzinPopup() {
+        if (!isParent()) return;
+        const seen = getSeenIzin();
+        const pending = izinList.filter(i => i.status === 'MENUNGGU PERSETUJUAN' && !seen.includes(i.id));
+        if (pending.length) showIzinPopup(pending[0]);
+    }
+
+    function handlePopupIzin(status) {
+        const id = popupIzinId;
+        closeIzinPopup();
+        if (id === null || !isParent()) return;
+        voteIzin(id, currentUser.role === 'Ibu' ? 'ibu' : 'ayah', status);
+    }
+
+    function waContact(name, waNumber) {
+        const msg = encodeURIComponent(`Halo ${name}, ini pesan dari portal DEBESCO FAMILY.`);
+        window.open(`https://wa.me/${waNumber}?text=${msg}`, '_blank');
+        showToast(`Membuka WhatsApp ${name}... 💬`);
+    }
+
+    // ================= KALENDER TAHUN SAAT INI =================
+    const nowInit = new Date();
+    let currentYear = nowInit.getFullYear();
+    let currentMonth = nowInit.getMonth();
+
+    const monthNamesID = [
+        'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
+        'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'
+    ];
+
+    const nationalHolidays = {
+        '1-1': 'Tahun Baru Masehi',
+        '1-27': 'Isra Miraj Nabi Muhammad SAW',
+        '2-17': 'Tahun Baru Imlek',
+        '3-19': 'Hari Raya Nyepi',
+        '3-20': 'Cuti Bersama Nyepi',
+        '4-3': 'Wafat Isa Almasih',
+        '4-10': 'Hari Raya Idul Fitri',
+        '4-11': 'Hari Raya Idul Fitri',
+        '5-1': 'Hari Buruh Internasional',
+        '5-13': 'Kenaikan Isa Almasih',
+        '5-25': 'Hari Raya Waisak',
+        '6-1': 'Hari Lahir Pancasila',
+        '7-27': 'Tahun Baru Islam',
+        '8-17': 'HUT Kemerdekaan RI',
+        '9-5': 'Maulid Nabi Muhammad SAW',
+        '12-25': 'Hari Raya Natal',
+        '12-26': 'Cuti Bersama Natal'
+    };
+
+    function renderCalendar() {
+        document.getElementById('calYearSpan').textContent = currentYear;
+        document.getElementById('calMonthLabel').textContent = `${monthNamesID[currentMonth]} ${currentYear}`;
+
+        const grid = document.getElementById('calGrid');
+        grid.innerHTML = `
+            <div class="cal-day-name">Min</div><div class="cal-day-name">Sen</div><div class="cal-day-name">Sel</div>
+            <div class="cal-day-name">Rab</div><div class="cal-day-name">Kam</div><div class="cal-day-name">Jum</div><div class="cal-day-name">Sab</div>
+        `;
+
+        const firstDay = new Date(currentYear, currentMonth, 1).getDay();
+        const daysInMonth = new Date(currentYear, currentMonth + 1, 0).getDate();
+        const monthKey = `${currentMonth + 1}`;
+        const notes = calendarNotes[`${currentYear}-${currentMonth + 1}`] || [];
+
+        for (let i = 0; i < firstDay; i++) grid.innerHTML += `<div class="cal-date empty"></div>`;
+
+        for (let d = 1; d <= daysInMonth; d++) {
+            const holKey = `${monthKey}-${d}`;
+            const isHoliday = !!nationalHolidays[holKey];
+            const hasNote = notes.some(n => n.day === d);
+            grid.innerHTML += `<div class="cal-date ${isHoliday ? 'holiday' : ''} ${hasNote ? 'has-note' : ''}" onclick="selectCalendarDate(${d})">${d}</div>`;
+        }
+
+        const evsEl = document.getElementById('calEvents');
+        let html = '';
+
+        for (let d = 1; d <= daysInMonth; d++) {
+            const holKey = `${monthKey}-${d}`;
+            if (nationalHolidays[holKey]) {
+                html += `<div class="cal-event-item holiday-item"><span><strong>${d} ${monthNamesID[currentMonth]}</strong></span><span>Libur: ${nationalHolidays[holKey]}</span></div>`;
+            }
+        }
+
+        notes.forEach(n => {
+            html += `<div class="cal-event-item"><span><strong>Tgl ${n.day}</strong></span><span>${n.desc}</span></div>`;
+        });
+
+        evsEl.innerHTML = html || `<div style="color:var(--text-muted);text-align:center;">Klik tanggal untuk menambah catatan kegiatan.</div>`;
+    }
+
+    function changeMonth(dir) {
+        currentMonth += dir;
+        if (currentMonth < 0) { currentMonth = 11; currentYear--; }
+        if (currentMonth > 11) { currentMonth = 0; currentYear++; }
+        renderCalendar();
+        showToast(`Kalender: ${monthNamesID[currentMonth]} ${currentYear}`);
+    }
+
+    function selectCalendarDate(d) {
+        const key = `${currentYear}-${currentMonth + 1}`;
+        const label = `${d} ${monthNamesID[currentMonth]} ${currentYear}`;
+        const holKey = `${currentMonth + 1}-${d}`;
+
+        if (nationalHolidays[holKey]) {
+            showToast(`🎉 ${label}: Libur Nasional - ${nationalHolidays[holKey]}`);
+        }
+
+        const note = prompt(`Catatan kegiatan keluarga untuk ${label}:`, '');
+        if (note !== null) {
+            if (!calendarNotes[key]) calendarNotes[key] = [];
+            const existing = calendarNotes[key].find(n => n.day === d);
+            if (note.trim() === '') {
+                calendarNotes[key] = calendarNotes[key].filter(n => n.day !== d);
+                showToast(`Catatan tanggal ${d} dihapus.`);
+            } else if (existing) {
+                existing.desc = note.trim();
+                showToast(`Catatan tanggal ${d} diperbarui! 📅`);
+            } else {
+                calendarNotes[key].push({ day: d, desc: note.trim() });
+                showToast(`Catatan baru ditambahkan pada tanggal ${d}! 📅`);
+            }
+            localStorage.setItem('deb_cal_notes_v2', JSON.stringify(calendarNotes));
+            renderCalendar();
+            broadcastSync();
+        }
+    }
+
+    // ================= KEGIATAN =================
+    function openKegiatanModal() { openModal('kegiatanModal'); renderKegiatanList(); }
+    function renderKegiatanList() {
+        const container = document.getElementById('kegiatanList');
+        if (kegiatanList.length === 0) {
+            container.innerHTML = `<div style="font-size:11px;color:var(--text-muted);text-align:center;">Belum ada kegiatan.</div>`;
+            return;
+        }
+        container.innerHTML = kegiatanList.map(k => `
+            <div style="display:flex;justify-content:space-between;align-items:center;background:#f5ede4;padding:8px 10px;border-radius:8px;font-size:11px;">
+                <div>
+                    <strong>${k.name}</strong>
+                    <span style="display:block;font-size:9px;color:#8c6d53;">${k.freq}</span>
+                </div>
+                <button class="pill-btn" style="background:#d9534f;color:#fff;" onclick="deleteKegiatan(${k.id})">
+                    <i class="fa-solid fa-trash"></i> Hapus
+                </button>
+            </div>
+        `).join('');
+    }
+    function addKegiatan() {
+        const name = document.getElementById('kegiatanName').value.trim();
+        const freq = document.getElementById('kegiatanFreq').value;
+        if (!name) { showToast('Nama kegiatan harus diisi!'); return; }
+        kegiatanList.push({ id: Date.now(), name, freq });
+        localStorage.setItem('deb_kegiatan', JSON.stringify(kegiatanList));
+        document.getElementById('kegiatanName').value = '';
+        renderKegiatanList();
+        broadcastSync();
+        showToast(`Kegiatan "${name}" (${freq}) berhasil ditambahkan!`);
+    }
+    function deleteKegiatan(id) {
+        kegiatanList = kegiatanList.filter(k => k.id !== id);
+        localStorage.setItem('deb_kegiatan', JSON.stringify(kegiatanList));
+        renderKegiatanList();
+        broadcastSync();
+        showToast('Kegiatan dihapus.');
+    }
+
+    // ================= JAM DIGITAL, ALARM SALAT & WARNING TIDUR 22.00 =================
+    const prayerTimes = [
+        { name: 'Subuh', time: '04:52' },
+        { name: 'Dzuhur', time: '12:15' },
+        { name: 'Ashar', time: '15:28' },
+        { name: 'Maghrib', time: '18:19' },
+        { name: 'Isya', time: '19:30' }
+    ];
+    let lastTriggeredMinute = '';
+    let sleepWarningShownDate = '';
+
+    function updateClock() {
+        const now = new Date();
+        const h = String(now.getHours()).padStart(2, '0');
+        const m = String(now.getMinutes()).padStart(2, '0');
+        const s = String(now.getSeconds()).padStart(2, '0');
+        document.getElementById('digitalClock').textContent = `${h}:${m}:${s}`;
+
+        const days = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
+        document.getElementById('digitalDate').textContent =
+            `${days[now.getDay()]}, ${now.getDate()} ${monthNamesID[now.getMonth()]} ${now.getFullYear()}`;
+
+        const curHM = `${h}:${m}`;
+        if (alarmEnabled && curHM !== lastTriggeredMinute) {
+            const found = prayerTimes.find(p => p.time === curHM);
+            if (found) {
+                lastTriggeredMinute = curHM;
+                triggerPrayerAlarm(found.name);
+            }
+        }
+
+        const todayKey = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}`;
+        if (now.getHours() === 22 && now.getMinutes() === 0 && sleepWarningShownDate !== todayKey) {
+            sleepWarningShownDate = todayKey;
+            triggerSleepWarning();
+        }
+        if (now.getHours() >= 22 || now.getHours() < 5) {
+            const ack = localStorage.getItem('deb_sleep_ack');
+            if (ack !== todayKey) {
+                document.getElementById('sleepWarningBanner').style.display = 'flex';
+            }
+        } else {
+            document.getElementById('sleepWarningBanner').style.display = 'none';
+        }
+    }
+
+    function triggerSleepWarning() {
+        document.getElementById('sleepWarningBanner').style.display = 'flex';
+        openModal('sleepModal');
+        showToast('⏰ PERINGATAN: Jam 22.00 WIB — Waktu Wajib Tidur Semua Keluarga!');
+        if (Notification.permission === 'granted') {
+            new Notification('⏰ Jam Wajib Tidur 22.00 WIB', {
+                body: 'Semua anggota DEBESCO FAMILY diwajibkan tidur malam sekarang!'
+            });
+        }
+    }
+
+    function dismissSleepBanner() {
+        const now = new Date();
+        const todayKey = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}`;
+        localStorage.setItem('deb_sleep_ack', todayKey);
+        document.getElementById('sleepWarningBanner').style.display = 'none';
+        broadcastSync();
+    }
+
+    function triggerPrayerAlarm(name) {
+        showToast(`🕌 WAKTU SALAT ${name.toUpperCase()} TELAH TIBA!`);
+        try {
+            const ctx = new (window.AudioContext || window.webkitAudioContext)();
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = 'sine';
+            osc.frequency.value = 660;
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start();
+            setTimeout(() => { osc.stop(); ctx.close(); }, 900);
+        } catch (e) {}
+    }
+
+    function toggleAlarm() {
+        alarmEnabled = !alarmEnabled;
+        localStorage.setItem('deb_alarm', alarmEnabled);
+        const btn = document.getElementById('alarmToggleBtn');
+        if (alarmEnabled) {
+            btn.textContent = 'Alarm Aktif ✓';
+            btn.classList.add('active-alarm');
+            showToast('Alarm pengingat salat & tidur 22.00 diaktifkan! 🔔');
+            if (Notification.permission !== 'granted') Notification.requestPermission?.();
+        } else {
+            btn.textContent = 'Aktifkan Alarm';
+            btn.classList.remove('active-alarm');
+            showToast('Alarm pengingat dinonaktifkan.');
+        }
+        broadcastSync();
+    }
+
+    function selectSalat(el, name) {
+        document.querySelectorAll('.salat-row').forEach(r => r.classList.remove('active'));
+        el.classList.add('active');
+        showToast(`Waktu salat dipilih: ${name}`);
+    }
+
+    // ================= JADWAL PELAJARAN SENIN - JUMAT =================
+    let currentScheduleChild = 'muhsin';
+
+    function switchSchedule(child, btn) {
+        currentScheduleChild = child;
+        document.querySelectorAll('#pelajaranTabs .tab-pill').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        renderScheduleTable();
+        showToast(`Jadwal pelajaran: ${child.toUpperCase()}`);
+    }
+
+    function renderScheduleTable() {
+        const rows = schedules[currentScheduleChild] || [];
+        document.getElementById('scheduleBody').innerHTML = rows.map((r, idx) => `
+            <tr>
+                <td contenteditable="true" onblur="editSchedule(${idx}, 'sen', this.innerText)">${r.sen}</td>
+                <td contenteditable="true" onblur="editSchedule(${idx}, 'sel', this.innerText)">${r.sel}</td>
+                <td contenteditable="true" onblur="editSchedule(${idx}, 'rab', this.innerText)">${r.rab}</td>
+                <td contenteditable="true" onblur="editSchedule(${idx}, 'kam', this.innerText)">${r.kam}</td>
+                <td contenteditable="true" onblur="editSchedule(${idx}, 'jum', this.innerText)">${r.jum}</td>
+                <td style="text-align:center;">
+                    <button class="pill-btn" style="background:#f6dede;color:#9e3030;padding:2px 5px;" onclick="deleteScheduleRow(${idx})">
+                        <i class="fa-solid fa-trash"></i>
+                    </button>
+                </td>
+            </tr>
+        `).join('');
+    }
+
+    function editSchedule(rowIdx, dayKey, val) {
+        schedules[currentScheduleChild][rowIdx][dayKey] = val;
+        localStorage.setItem('deb_schedules_v2', JSON.stringify(schedules));
+        broadcastSync();
+        showToast('Jadwal pelajaran diperbarui & tersinkron!');
+    }
+
+    function addScheduleRow() {
+        schedules[currentScheduleChild].push({ sen: '10:00 Mapel', sel: '-', rab: '-', kam: '-', jum: '-' });
+        localStorage.setItem('deb_schedules_v2', JSON.stringify(schedules));
+        renderScheduleTable();
+        broadcastSync();
+        showToast(`Baris jadwal baru ditambahkan untuk ${currentScheduleChild.toUpperCase()}`);
+    }
+
+    function deleteScheduleRow(idx) {
+        schedules[currentScheduleChild].splice(idx, 1);
+        localStorage.setItem('deb_schedules_v2', JSON.stringify(schedules));
+        renderScheduleTable();
+        broadcastSync();
+        showToast('Baris jadwal dihapus.');
+    }
+
+    // ================= EKSKUL =================
+    let currentEkskulChild = 'Muhsin';
+
+    function switchEkskul(child, btn) {
+        currentEkskulChild = child;
+        document.querySelectorAll('#ekskulTabs .tab-pill').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        renderEkskulList();
+        showToast(`Kegiatan Tambahan / Ekskul: ${child}`);
+    }
+
+    function renderEkskulList() {
+        const list = ekskulData[currentEkskulChild] || [];
+        const container = document.getElementById('ekskulList');
+        if (list.length === 0) {
+            container.innerHTML = `<div style="font-size:10px;color:var(--text-muted);text-align:center;">Belum ada ekskul/kegiatan tambahan.</div>`;
+            return;
+        }
+        container.innerHTML = list.map((item, idx) => `
+            <div class="ekskul-item">
+                <span><i class="fa-solid fa-star" style="color:#c89d84;"></i> ${item}</span>
+                <button class="pill-btn" style="background:#f6dede;color:#9e3030;padding:2px 6px;" onclick="deleteEkskul(${idx})">
+                    <i class="fa-solid fa-trash"></i>
+                </button>
+            </div>
+        `).join('');
+    }
+
+    function addEkskul() {
+        const input = document.getElementById('newEkskulInput');
+        const val = input.value.trim();
+        if (!val) { showToast('Nama ekskul harus diisi!'); return; }
+        if (!ekskulData[currentEkskulChild]) ekskulData[currentEkskulChild] = [];
+        ekskulData[currentEkskulChild].push(val);
+        localStorage.setItem('deb_ekskul', JSON.stringify(ekskulData));
+        input.value = '';
+        renderEkskulList();
+        broadcastSync();
+        showToast(`Ekskul "${val}" ditambahkan untuk ${currentEkskulChild}!`);
+    }
+
+    function deleteEkskul(idx) {
+        ekskulData[currentEkskulChild].splice(idx, 1);
+        localStorage.setItem('deb_ekskul', JSON.stringify(ekskulData));
+        renderEkskulList();
+        broadcastSync();
+        showToast('Kegiatan tambahan / ekskul dihapus.');
+    }
+
+    // ================= JADWAL UJIAN =================
+    function openExamModal() { openModal('examModal'); renderExamSchedule(); }
+
+    function renderExamSchedule() {
+        const child = document.getElementById('examChildSelect').value;
+        const list = examData[child] || [];
+        const container = document.getElementById('examList');
+
+        if (list.length === 0) {
+            container.innerHTML = `<div style="font-size:11px;color:var(--text-muted);text-align:center;">Belum ada jadwal ujian untuk ${child}.</div>`;
+            return;
+        }
+
+        container.innerHTML = list.map((item, idx) => `
+            <div style="display:flex;justify-content:space-between;align-items:center;background:#f5ede4;padding:8px 10px;border-radius:8px;font-size:11px;">
+                <div>
+                    <strong>${item.subject}</strong>
+                    <span style="display:block;font-size:10px;color:#7a6f68;">${item.date} • ${item.time}</span>
+                </div>
+                <div style="display:flex;gap:4px;">
+                    <button class="pill-btn" style="background:#e9ddd0;" onclick="editExamItem('${child}', ${idx})"><i class="fa-solid fa-pen"></i></button>
+                    <button class="pill-btn" style="background:#f6dede;color:#9e3030;" onclick="deleteExamItem('${child}', ${idx})"><i class="fa-solid fa-trash"></i></button>
+                </div>
+            </div>
+        `).join('');
+    }
+
+    function addExamItem() {
+        const child = document.getElementById('examChildSelect').value;
+        const subject = document.getElementById('examInputSubject').value.trim();
+        const date = document.getElementById('examInputDate').value;
+        const time = document.getElementById('examInputTime').value.trim() || '07:30 - 09:30';
+
+        if (!subject || !date) { showToast('Mata pelajaran dan tanggal ujian wajib diisi!'); return; }
+        if (!examData[child]) examData[child] = [];
+        examData[child].push({ subject, date, time });
+        localStorage.setItem('deb_exams', JSON.stringify(examData));
+
+        document.getElementById('examInputSubject').value = '';
+        document.getElementById('examInputDate').value = '';
+        document.getElementById('examInputTime').value = '';
+        renderExamSchedule();
+        broadcastSync();
+        showToast(`Jadwal ujian "${subject}" ditambahkan untuk ${child} & tersinkron!`);
+    }
+
+    function editExamItem(child, idx) {
+        const item = examData[child][idx];
+        if (!item) return;
+        const newSubject = prompt('Edit Mata Pelajaran:', item.subject);
+        if (newSubject === null) return;
+        const newDate = prompt('Edit Tanggal (YYYY-MM-DD):', item.date);
+        if (newDate === null) return;
+        const newTime = prompt('Edit Jam:', item.time);
+        if (newTime === null) return;
+
+        item.subject = newSubject.trim() || item.subject;
+        item.date = newDate.trim() || item.date;
+        item.time = newTime.trim() || item.time;
+        localStorage.setItem('deb_exams', JSON.stringify(examData));
+        renderExamSchedule();
+        broadcastSync();
+        showToast('Jadwal ujian diperbarui & tersinkron!');
+    }
+
+    function deleteExamItem(child, idx) {
+        if (!confirm(`Hapus jadwal ujian ini untuk ${child}?`)) return;
+        examData[child].splice(idx, 1);
+        localStorage.setItem('deb_exams', JSON.stringify(examData));
+        renderExamSchedule();
+        broadcastSync();
+        showToast('Jadwal ujian dihapus.');
+    }
+
+    // ================= PROFIL ANGGOTA =================
+    function renderMembers() {
+        const container = document.getElementById('profilAvatars');
+        container.innerHTML = '';
+        members.forEach((m, idx) => {
+            const isLoggedInMember = currentUser && (
+                currentUser.email === m.email ||
+                currentUser.name.toLowerCase() === m.name.toLowerCase()
+            );
+            const div = document.createElement('div');
+            div.className = 'profil-item' + (idx === 0 ? ' active' : '');
+            div.onclick = () => selectProfile(div, m.name);
+            div.innerHTML = `
+                <img src="${m.img}" alt="${m.name}" style="${isLoggedInMember ? 'border:2px solid #4285F4;' : ''}">
+                <span class="upload-badge" title="Unggah foto profil ${m.name}" onclick="event.stopPropagation(); triggerProfileUpload('${m.id}')">
+                    <i class="fa-solid fa-camera"></i>
+                </span>
+                <span class="edit-member-btn" title="Edit / Hapus ${m.name}" onclick="event.stopPropagation(); openMemberModalForEdit('${m.id}')">
+                    <i class="fa-solid fa-pen"></i>
+                </span>
+                <p>${m.name}</p>
+                <span style="font-size:7px;color:var(--text-muted);display:block;">${isLoggedInMember ? '● Login Gmail' : m.role}</span>
+                <input type="file" id="upload_${m.id}" accept="image/*" style="display:none" onchange="handleProfileUpload('${m.id}', event)">
+            `;
+            container.appendChild(div);
+        });
+    }
+
+    function triggerProfileUpload(id) {
+        const m = members.find(x => x.id === id);
+        if (!m) return;
+        const isSelf = currentUser && (
+            currentUser.email === m.email ||
+            currentUser.name.toLowerCase() === m.name.toLowerCase() ||
+            currentUser.role === 'Ayah'
+        );
+        if (!isSelf) {
+            showToast(`⚠️ Hanya ${m.name} (login Gmail ${m.email}) atau Ayah yang dapat mengganti foto profil ${m.name}!`);
+            return;
+        }
+        document.getElementById(`upload_${id}`).click();
+    }
+
+    async function handleProfileUpload(id, e) {
+        const file = e.target.files[0];
+        if (!file) return;
+        showToast('Mengunggah foto profil ke Firebase Storage...');
+        const downloadURL = await window.firebaseHelpers.uploadFileToStorage(file, `profile_${id}`);
+        const member = members.find(m => m.id === id);
+        if (member) {
+            member.img = downloadURL;
+            try { localStorage.setItem('deb_members', JSON.stringify(members)); } catch {}
+            renderMembers();
+            renderMapMarkers();
+            broadcastSync();
+            showToast(`Foto profil ${member.name} berhasil diunggah & tersinkron! 📸`);
+        }
+        e.target.value = '';
+    }
+
+    function selectProfile(el, name) {
+        document.querySelectorAll('.profil-item').forEach(i => i.classList.remove('active'));
+        el.classList.add('active');
+        showToast(`Profil aktif: ${name}`);
+    }
+
+    function openMemberModalForAdd() {
+        if (currentUser && currentUser.role === 'Anak') {
+            showToast('⚠️ Hanya Ayah atau Ibu yang dapat menambah anggota keluarga.');
+            return;
+        }
+        document.getElementById('memberModalTitle').textContent = 'Tambah Anggota Keluarga';
+        document.getElementById('editMemberId').value = '';
+        document.getElementById('newMemberName').value = '';
+        document.getElementById('newMemberEmail').value = '';
+        document.getElementById('newMemberRole').value = '';
+        document.getElementById('newMemberSchool').value = '';
+        document.getElementById('newMemberJob').value = '';
+        document.getElementById('newMemberBirth').value = '';
+        document.getElementById('deleteMemberBtn').style.display = 'none';
+        openModal('addMemberModal');
+    }
+
+    function openMemberModalForEdit(id) {
+        if (currentUser && currentUser.role === 'Anak') {
+            showToast('⚠️ Hanya Ayah atau Ibu yang dapat mengedit data anggota.');
+            return;
+        }
+        const m = members.find(x => x.id === id);
+        if (!m) return;
+        document.getElementById('memberModalTitle').textContent = `Edit Anggota: ${m.name}`;
+        document.getElementById('editMemberId').value = m.id;
+        document.getElementById('newMemberName').value = m.name;
+        document.getElementById('newMemberEmail').value = m.email || '';
+        document.getElementById('newMemberRole').value = m.role;
+        document.getElementById('newMemberSchool').value = m.school || '';
+        document.getElementById('newMemberJob').value = m.job || '';
+        document.getElementById('newMemberBirth').value = m.birth || '';
+        document.getElementById('deleteMemberBtn').style.display = 'inline-flex';
+        openModal('addMemberModal');
+    }
+
+    function submitNewMember() {
+        const editId = document.getElementById('editMemberId').value;
+        const name = document.getElementById('newMemberName').value.trim();
+        const email = document.getElementById('newMemberEmail').value.trim();
+        const role = document.getElementById('newMemberRole').value.trim() || 'Anggota';
+        const school = document.getElementById('newMemberSchool').value.trim() || '-';
+        const job = document.getElementById('newMemberJob').value.trim() || '-';
+        const birth = document.getElementById('newMemberBirth').value;
+
+        if (!name) { showToast('Nama tidak boleh kosong!'); return; }
+        if (!birth) { showToast('Tanggal lahir wajib diisi!'); return; }
+
+        if (editId) {
+            const m = members.find(x => x.id === editId);
+            if (m) {
+                m.name = name; m.email = email; m.role = role; m.school = school; m.job = job; m.birth = birth;
+                showToast(`Data anggota "${name}" diperbarui & tersinkron!`);
+            }
+        } else {
+            members.push({
+                id: name.toLowerCase().replace(/\s+/g, '_') + '_' + Date.now(),
+                name, email, role, school, job, birth,
+                img: `https://i.pravatar.cc/100?u=${encodeURIComponent(name)}`,
+                lat: -0.505 + (Math.random() - 0.5) * 0.02,
+                lng: 101.445 + (Math.random() - 0.5) * 0.02,
+                loc: 'Pekanbaru'
+            });
+            showToast(`Anggota "${name}" berhasil ditambahkan & tersinkron!`);
+        }
+
+        try { localStorage.setItem('deb_members', JSON.stringify(members)); } catch {}
+        renderMembers();
+        renderMapMarkers();
+        broadcastSync();
+        closeModal('addMemberModal');
+        checkBirthdays();
+    }
+
+    function deleteCurrentMember() {
+        const editId = document.getElementById('editMemberId').value;
+        deleteMember(editId);
+    }
+
+    function deleteMember(id) {
+        const m = members.find(x => x.id === id);
+        if (!m) return;
+        if (!confirm(`Hapus anggota "${m.name}" dari keluarga?`)) return;
+        members = members.filter(x => x.id !== id);
+        localStorage.setItem('deb_members', JSON.stringify(members));
+        renderMembers();
+        renderMapMarkers();
+        broadcastSync();
+        closeModal('addMemberModal');
+        showToast(`Anggota "${m.name}" telah dihapus & tersinkron.`);
+    }
+
+    // ================= NOTIFIKASI ULANG TAHUN =================
+    function checkBirthdays() {
+        const today = new Date();
+        const tMonth = today.getMonth() + 1;
+        const tDate = today.getDate();
+
+        members.forEach(m => {
+            if (!m.birth) return;
+            const parts = m.birth.split('-');
+            if (parts.length !== 3) return;
+            const bMonth = parseInt(parts[1], 10);
+            const bDate = parseInt(parts[2], 10);
+
+            if (bMonth === tMonth && bDate === tDate) {
+                showToast(`🎉 SELAMAT ULANG TAHUN, ${m.name.toUpperCase()}! 🎂`);
+                if (Notification.permission === 'granted') {
+                    new Notification(`🎂 Ulang Tahun ${m.name}`, {
+                        body: `Selamat ulang tahun untuk ${m.name} hari ini!`
+                    });
+                }
+            }
+        });
+    }
+
+    // ================= GALERI =================
+    function renderGallery() {
+        const grid = document.getElementById('galeriGrid');
+        if (gallery.length === 0) {
+            grid.innerHTML = `<div style="grid-column:1/-1;text-align:center;font-size:11px;color:var(--text-muted);padding:12px;">Belum ada foto galeri. Klik "Tambah / Upload Foto".</div>`;
+            return;
+        }
+        grid.innerHTML = gallery.map((g, idx) => `
+            <div class="galeri-item">
+                <img src="${g.img}" alt="${g.caption}">
+                <button class="galeri-del-btn" title="Hapus foto" onclick="deleteGalleryItem(${idx})">✕</button>
+                <div class="galeri-caption">${g.caption}</div>
+            </div>
+        `).join('');
+    }
+
+    async function handleGalleryUpload(e) {
+        const file = e.target.files[0];
+        if (!file) return;
+        const caption = prompt('Masukkan keterangan foto kegiatan:', 'Kegiatan Keluarga') || 'Kegiatan Keluarga';
+        showToast('Mengunggah foto ke Firebase Storage...');
+        const downloadURL = await window.firebaseHelpers.uploadFileToStorage(file, 'gallery');
+        gallery.unshift({ img: downloadURL, caption });
+        try { localStorage.setItem('deb_gallery', JSON.stringify(gallery)); } catch {}
+        renderGallery();
+        broadcastSync();
+        showToast('Foto kegiatan berhasil diunggah ke Galeri & tersinkron! 🖼️');
+        e.target.value = '';
+    }
+
+    function deleteGalleryItem(idx) {
+        if (!confirm('Hapus foto galeri ini?')) return;
+        gallery.splice(idx, 1);
+        localStorage.setItem('deb_gallery', JSON.stringify(gallery));
+        renderGallery();
+        broadcastSync();
+        showToast('Foto galeri dihapus & tersinkron.');
+    }
+
+    // ================= PETA INTERAKTIF & GPS REAL-TIME =================
+    let map;
+    let markersLayer;
+    let gpsWatchId = null;
+    let gpsAutoActive = false;
+
+    function initFamilyMap() {
+        map = L.map('familyMap').setView([-0.5071, 101.4478], 13);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            attribution: '&copy; OpenStreetMap'
+        }).addTo(map);
+        renderMapMarkers();
+    }
+
+    function renderMapMarkers() {
+        if (!map) return;
+        if (markersLayer) map.removeLayer(markersLayer);
+        markersLayer = L.layerGroup().addTo(map);
+
+        const listEl = document.getElementById('familyMapList');
+        listEl.innerHTML = '';
+
+        members.forEach(m => {
+            const marker = L.marker([m.lat, m.lng]).addTo(markersLayer);
+            marker.bindPopup(`
+                <div style="font-family:Poppins;font-size:11px;">
+                    <strong>${m.name}</strong> (${m.role})<br>
+                    📍 ${m.loc}<br>
+                    <a href="https://www.google.com/maps/search/?api=1&query=${m.lat},${m.lng}" target="_blank" style="color:#8c6d53;font-weight:600;">
+                        Buka di Google Maps
+                    </a>
+                </div>
+            `);
+            listEl.innerHTML += `
+                <div style="display:flex;justify-content:space-between;padding:3px 0;border-bottom:1px dashed #d5c8b8;">
+                    <span><strong>${m.name}</strong> - ${m.loc}</span>
+                    <a href="https://www.google.com/maps/search/?api=1&query=${m.lat},${m.lng}" target="_blank" style="color:#8c6d53;text-decoration:none;">Maps ↗</a>
+                </div>
+            `;
+        });
+    }
+
+    let lastLocationSyncAt = 0;
+
+    async function pushMyLocation(memberId, loc) {
+        if (!currentUser || !window.firebaseHelpers || !window.firebaseHelpers.saveLocation) return;
+        const res = await window.firebaseHelpers.saveLocation(memberId, loc);
+        if (!res.ok) setSyncStatus('error', describeSyncError(res));
+    }
+
+    function updateTargetMemberLocation(lat, lng, force = false) {
+        let target = members.find(m =>
+            currentUser && (
+                m.email === currentUser.email ||
+                m.name.toLowerCase() === currentUser.name.toLowerCase()
+            )
+        );
+        if (!target) target = members.find(m => m.id === 'muhsin') || members[0];
+
+        target.lat = lat;
+        target.lng = lng;
+        target.loc = `GPS Real-Time (${lat.toFixed(4)}, ${lng.toFixed(4)})`;
+
+        // Lokasi disimpan di key sendiri agar tidak menimpa data anggota lain
+        const locs = readLocal('deb_locations') || {};
+        locs[target.id] = { lat, lng, loc: target.loc, t: Date.now() };
+        writeLocal('deb_locations', locs);
+        renderMapMarkers();
+
+        const nowMs = Date.now();
+        if (force || nowMs - lastLocationSyncAt > 20000) {
+            lastLocationSyncAt = nowMs;
+            pushMyLocation(target.id, locs[target.id]);
+        }
+        if (map) map.setView([lat, lng], 15);
+        return target;
+    }
+
+    function updateRealtimeGPS() {
+        if (!navigator.geolocation) {
+            showToast('Browser tidak mendukung GPS Geolocation.');
+            return;
+        }
+        showToast('Mendeteksi lokasi GPS real-time...');
+        navigator.geolocation.getCurrentPosition(
+            function(pos) {
+                const target = updateTargetMemberLocation(pos.coords.latitude, pos.coords.longitude, true);
+                showToast(`Lokasi ${target.name} diperbarui real-time & tersinkron! 📍`);
+            },
+            function() {
+                showToast('Izin lokasi ditolak / tidak tersedia. Aktifkan izin GPS di browser.');
+            },
+            { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
+        );
+    }
+
+    function toggleGPSAutoTracking() {
+        const btn = document.getElementById('gpsToggleBtn');
+        if (!navigator.geolocation) {
+            showToast('Browser tidak mendukung GPS.');
+            return;
+        }
+
+        if (gpsAutoActive && gpsWatchId !== null) {
+            navigator.geolocation.clearWatch(gpsWatchId);
+            gpsWatchId = null;
+            gpsAutoActive = false;
+            btn.textContent = 'Aktifkan Auto-Track GPS Semua Anggota';
+            btn.style.background = '#e9ddd0';
+            btn.style.color = '#4b3e35';
+            showToast('Auto-Track GPS dihentikan.');
+            return;
+        }
+
+        startAutoGPSTracking(true);
+    }
+
+    function startAutoGPSTracking(manualTrigger = false) {
+        if (!navigator.geolocation) return;
+        const btn = document.getElementById('gpsToggleBtn');
+
+        if (gpsAutoActive && gpsWatchId !== null) {
+            if (manualTrigger) showToast('Auto-Track GPS sudah aktif & berjalan.');
+            return;
+        }
+
+        navigator.geolocation.getCurrentPosition(
+            function(pos) {
+                const target = updateTargetMemberLocation(pos.coords.latitude, pos.coords.longitude);
+                showToast(`📍 GPS real-time ${target.name} terdeteksi & tersinkron!`);
+            },
+            function() {
+                if (manualTrigger) showToast('Izin lokasi GPS belum diizinkan di browser.');
+            },
+            { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
+        );
+
+        gpsAutoActive = true;
+        if (btn) {
+            btn.textContent = 'Auto-Track GPS AKTIF ✓ (Klik untuk Stop)';
+            btn.style.background = '#5cb874';
+            btn.style.color = '#fff';
+        }
+
+        if (Notification.permission !== 'granted') Notification.requestPermission?.();
+
+        gpsWatchId = navigator.geolocation.watchPosition(
+            function(pos) {
+                const target = updateTargetMemberLocation(pos.coords.latitude, pos.coords.longitude);
+                console.log(`📍 GPS update ${target.name}:`, pos.coords.latitude, pos.coords.longitude);
+            },
+            function(err) {
+                console.warn('GPS watch error:', err);
+            },
+            { enableHighAccuracy: true, maximumAge: 3000, timeout: 15000 }
+        );
+
+        if (manualTrigger) showToast('Auto-Track GPS semua anggota AKTIF & berjalan real-time! 📡');
+    }
+
+    // ================= DARURAT & WHATSAPP CEPAT =================
+    function openEmergencyModal() { openModal('emergencyModal'); }
+    function triggerEmergencyAll() {
+        const text = encodeURIComponent('🚨 DARURAT KELUARGA! Mohon segera hubungi / cek lokasi keluarga sekarang!');
+        window.open(`https://wa.me/6285264645354?text=${text}`, '_blank');
+        showToast('🚨 Sinyal darurat dikirim via WhatsApp ke seluruh keluarga!');
+        closeModal('emergencyModal');
+    }
+
+    function sendQuickWA() {
+        const msg = encodeURIComponent("Ayah, Ibu, kami sudah sampai di tujuan dengan aman.");
+        window.open(`https://wa.me/6285264645354?text=${msg}`, '_blank');
+        showToast('Membuka WhatsApp untuk kirim pesan cepat... 💬');
+    }
+
+    // ================= INISIALISASI =================
+    if (!localStorage.getItem('deb_izin_cleaned_v2')) {
+        localStorage.setItem('deb_izin', JSON.stringify([]));
+        localStorage.setItem('deb_izin_cleaned_v2', '1');
+        izinList = [];
+    }
+
+    // Selalu mulai dari gerbang login manual (tidak auto-login)
+    checkLoginGate();
+    applyCoverImage();
+    renderIzinCards();
+    renderMembers();
+    renderCalendar();
+    renderGallery();
+    renderKegiatanList();
+    renderEkskulList();
+    updateClock();
+    setInterval(updateClock, 1000);
+    if (alarmEnabled) {
+        document.getElementById('alarmToggleBtn').textContent = 'Alarm Aktif ✓';
+        document.getElementById('alarmToggleBtn').classList.add('active-alarm');
+    }
+    switchSchedule('muhsin', document.querySelector('#pelajaranTabs .tab-pill.active'));
+    applyLocationsToMembers();
+    initFamilyMap();
+    setTimeout(checkBirthdays, 3500);
+
+    // ================= HASIL LOGIN REDIRECT (cadangan jika popup diblokir) =================
+    // Jika browser/HP memblokir popup, login Google memakai pengalihan halaman.
+    // Setelah kembali ke halaman ini, hasilnya diproses di sini.
+    whenFirebaseReady(async () => {
+        let pending = null;
+        try { pending = JSON.parse(sessionStorage.getItem('deb_pending_login') || 'null'); } catch (e) {}
+        if (!pending) return;
+
+        setLoginBusy(true);
+        const res = await window.firebaseHelpers.handleRedirectResult();
+        if (res && res.ok) {
+            await finishGoogleLogin(res.user, pending);
+        } else {
+            try { sessionStorage.removeItem('deb_pending_login'); } catch (e) {}
+            setLoginBusy(false);
+            if (res && !res.ok) showLoginError(describeAuthError(res));
+        }
+    });
+</script>
+
+</body>
+</html>
